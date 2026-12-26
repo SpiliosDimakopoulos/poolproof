@@ -280,6 +280,12 @@ def test_names_of_other_modules_and_places_of_arguments():
         "KeepsData": {"data": "of type Data", "node": "of type Node"},
         "OneOfTwo": {"node": "of type Node"},
         "NeverThere": {"node": "of type Absent"},
+        "StandIn": {"node": "of type Node"},
+        "Stopgaps": {
+            "tried": "of type Node",
+            "either": "of type Either",
+            "late": "of type Late",
+        },
     }
 
 

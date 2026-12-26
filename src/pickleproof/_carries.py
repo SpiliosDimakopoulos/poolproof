@@ -29,7 +29,7 @@ from ._check import state
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
 MISSING = object()  # a name that stands for nothing known
 _TYPING: dict = {}  # id of a module -> what `_for_typing` found
-_SURE: dict = {}  # id of a module -> the same, only of `if TYPE_CHECKING:`, also what is not loaded
+_GONE: dict = {}  # id of a module -> names of a failed import, for which it has a None
 _NAMES: dict = {}  # id of a module -> what its annotations can name
 _FIELDS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_fields` found)
 _INSIDE: dict = {}  # (id of a class that only holds data, depth) -> the verdict on its fields
@@ -137,7 +137,7 @@ def imported(module, node) -> dict:
 
 
 def _for_typing(module) -> dict:
-    """The names that the module imports under an `if`, such as `if TYPE_CHECKING:`."""
+    """The names that the module imports under an `if` or a `try`, as far as they are loaded."""
     path = vars(module).get("__file__")
     if id(module) in _TYPING:
         return _TYPING[id(module)]
@@ -146,23 +146,41 @@ def _for_typing(module) -> dict:
         if not str(path).endswith(".py") or os.path.getsize(path) > 2_000_000:
             return found
         with tokenize.open(path) as file:
-            todo: list = list(ast.parse(file.read()).body)
+            body = ast.parse(file.read()).body
     except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
         return found
-    sure: dict = {}
+    todo = [(node, False, False) for node in body]
+    told: dict = {}  # what the type checker is told, which goes before the other imports
+    tried, typed = set(), set()  # imported in a `try` and not there, bound for the type checker
     while todo:
-        node = todo.pop()
-        test = getattr(node, "test", None) if isinstance(node, ast.If) else None
-        if getattr(test, "attr", getattr(test, "id", "")) == "TYPE_CHECKING":
-            for inner in node.body:
-                if isinstance(inner, (ast.Import, ast.ImportFrom)):
-                    sure.update(imported(module, inner))
-        if isinstance(node, (ast.If, ast.Try)):
-            todo += ast.iter_child_nodes(node)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            found.update({k: v for k, v in imported(module, node).items() if v is not MISSING})
-    _SURE[id(module)] = sure
+        node, checker, trying = todo.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, value in imported(module, node).items():
+                if value is not MISSING and value is not None:
+                    (told if checker else found)[name] = value
+                elif trying:
+                    tried.add(name)
+                if checker:
+                    typed.add(name)
+        elif isinstance(node, (ast.If, ast.Try, ast.ExceptHandler)):
+            if isinstance(node, ast.If):
+                words = {getattr(n, "attr", getattr(n, "id", "")) for n in ast.walk(node.test)}
+                checker = checker or "TYPE_CHECKING" in words
+            trying = trying or isinstance(node, ast.Try)
+            todo += [(inner, checker, trying) for inner in ast.iter_child_nodes(node)]
+        elif checker and isinstance(node, ast.ClassDef):
+            typed.add(node.name)
+        elif checker and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            if not (isinstance(node.value, ast.Constant) and node.value.value is None):
+                typed.update(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+    found.update(told)
+    _GONE[id(module)] = tried - typed
     return found
+
+
+def _names_types(value) -> bool:
+    """Whether it is a class or made by `typing`, not any object of the program."""
+    return is_a(value, (type, str)) or type(value).__module__ in ("types", "typing")
 
 
 def _names(module) -> dict:
@@ -170,12 +188,18 @@ def _names(module) -> dict:
     if not is_a(module, types.ModuleType):
         return {}
     if id(module) not in _NAMES:
-        found = _for_typing(module)
-        sure = _SURE.get(id(module), {})
-        told = {k: v for k, v in {**found, **sure}.items() if v is not None and v is not MISSING}
-        # `Node = None` beside `if TYPE_CHECKING:` says nothing about the type. Any other value
-        # is what the program works with, whatever the type checker is told.
-        real = {k: v for k, v in vars(module).items() if v is not None or k not in sure}
+        told = _for_typing(module)
+        gone = _GONE.get(id(module), ())
+        # What the program works with comes first. `Node = None` is a stopgap that says nothing
+        # about the type, unless the import it stands for failed: then nobody can pass a Node.
+        # `Node = "Node"` says nothing either, nor does a stand-in or a module named like the class.
+        real = {
+            k: v
+            for k, v in vars(module).items()
+            if (v is not None or k in gone)
+            and not (type(v) is str and v == k)
+            and (not is_a(told.get(k), type) or _names_types(v))
+        }
         _NAMES[id(module)] = {**told, **real}
     return _NAMES[id(module)]
 

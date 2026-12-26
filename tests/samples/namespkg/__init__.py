@@ -15,6 +15,20 @@ if TYPE_CHECKING:
 else:
     Stopgap = None
 
+if TYPE_CHECKING:
+    try:
+        from .types import Node as Tried
+    except ImportError:
+        pass
+    Either = Union[types.Node, str]
+else:
+    Tried = Either = None
+if TYPE_CHECKING:
+    from .types import Node as StoodFor
+else:
+    StoodFor = object()  # finds the class when it is asked
+Late = None  # filled by a function
+
 Faster = types.Absent or types.Node
 try:
     from no_such_package import Array
@@ -223,10 +237,22 @@ class NeverThere(Exception):  # its name is None also where it is imported from
         self.node = node
 
 
-class NotInstalled(Exception):  # nobody can pass one
-    def __init__(self, array: Array = None):
+class Stopgaps(Exception):  # each name is None while the program runs
+    def __init__(self, tried: Tried | None, either: Either | None = "", late: Late | None = ""):
         super().__init__("x")
-        self.array = array
+        self.tried, self.either, self.late = tried, either, late
+
+
+class StandIn(Exception):
+    def __init__(self, node: StoodFor | None):
+        super().__init__("x")
+        self.node = node
+
+
+class NotInstalled(Exception):  # nobody can pass one
+    def __init__(self, array: Array = None, other: Array | None = None):
+        super().__init__("x")
+        self.array, self.other = array, other
 
 
 def two_places(node: types.Node):
