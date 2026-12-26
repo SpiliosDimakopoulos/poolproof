@@ -29,9 +29,11 @@ from ._check import state
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
 MISSING = object()  # a name that stands for nothing known
 _TYPING: dict = {}  # id of a module -> what `_for_typing` found
+_SURE: dict = {}  # id of a module -> the same, only of `if TYPE_CHECKING:`
+_FOR_TYPING = ("TYPE_CHECKING", "typing.TYPE_CHECKING", "t.TYPE_CHECKING")
 _NAMES: dict = {}  # id of a module -> what its annotations can name
-_FIELDS: dict = {}  # class -> what `_fields` found
-_INSIDE: dict = {}  # (class that only holds data, depth) -> the verdict on its fields
+_FIELDS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_fields` found)
+_INSIDE: dict = {}  # (id of a class that only holds data, depth) -> the verdict on its fields
 ARGS: dict = {}  # id of a class -> calls: (positional, by keyword), each (verdict, why)
 OPEN: set = set()  # ids of classes that are also called with *args or **kwargs
 SET: dict = {}  # id of a class -> {attribute: (verdict, why)}, set on it from outside
@@ -142,12 +144,18 @@ def _for_typing(module) -> dict:
             todo: list = list(ast.parse(file.read()).body)
     except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
         return found
+    sure: dict = {}
     while todo:
         node = todo.pop()
+        if isinstance(node, ast.If) and ast.unparse(node.test) in _FOR_TYPING:
+            for inner in node.body:
+                if isinstance(inner, (ast.Import, ast.ImportFrom)):
+                    sure.update(imported(module, inner))
         if isinstance(node, (ast.If, ast.Try)):
             todo += ast.iter_child_nodes(node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             found.update({k: v for k, v in imported(module, node).items() if v is not MISSING})
+    _SURE[id(module)] = {k: v for k, v in sure.items() if v is not MISSING}
     return found
 
 
@@ -156,7 +164,9 @@ def _names(module) -> dict:
     if not is_a(module, types.ModuleType):
         return {}
     if id(module) not in _NAMES:
-        _NAMES[id(module)] = {**_for_typing(module), **vars(module)}
+        # `Node = None` for the time when the program runs says nothing about the type.
+        real = {k: v for k, v in vars(module).items() if v is not None}
+        _NAMES[id(module)] = {**_for_typing(module), **real, **_SURE.get(id(module), {})}
     return _NAMES[id(module)]
 
 
@@ -193,17 +203,17 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
     if issubclass(base, BaseException):
         return UNKNOWN, AnException([base])
     name = f"of type {base.__qualname__}"
-    if base not in _FIELDS:
-        _FIELDS[base] = _fields(base)
-    fields = _FIELDS[base]
+    if id(base) not in _FIELDS:  # not every class can be a key
+        _FIELDS[id(base)] = base, _fields(base)
+    fields = _FIELDS[id(base)][1]
     if fields is not None:
         home = sys.modules.get(base.__module__)
-        if (base, depth) not in _INSIDE:
+        if (id(base), depth) not in _INSIDE:
             inner = worst([(PLAIN, ""), *(by_type(f, depth + 1, home) for f in fields)])
-            _INSIDE[base, depth] = inner
-        inner = _INSIDE[base, depth]
+            _INSIDE[id(base), depth] = inner
+        inner = _INSIDE[id(base), depth]
         return (OBJECT, name) if inner[0] == OBJECT else inner
-    if issubclass(base, _CONTAINERS) or base in _ABSTRACT:
+    if issubclass(base, _CONTAINERS) or any(base is a for a in _ABSTRACT):
         return worst([(PLAIN, ""), *(by_type(a, depth + 1, module) for a in args if a is not ...)])
     for klass in base.__mro__:
         if klass is not object and {"__reduce__", "__reduce_ex__", "__getstate__"} & set(
@@ -635,7 +645,7 @@ def carried(cls: type) -> dict:
             continue
         if param.kind is param.VAR_POSITIONAL:
             # Not found is not gone: it may be deep inside, or need other values.
-            named, lost = False, []
+            named, lost = [], []
             for (times, at), verdicts in passed.get(param.name, {}).items():
                 verdict = worst(verdicts)
                 if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
@@ -643,10 +653,9 @@ def carried(cls: type) -> dict:
                     names = _own(traced[0]) if traced else []
                     for name in names:
                         add(name, verdict)
-                    named = named or bool(names)
-                    lost.append(verdict)
-            if lost and not named:
-                add("args", worst(lost))
+                    (named if names else lost).append((verdict, getattr(verdict[1], "classes", ())))
+            for verdict in [v for v in lost if v not in named]:
+                add("args", verdict[0])
             continue
         traced = _trace(cls, func, params, hints, param)
         if traced is None or not traced[0]:

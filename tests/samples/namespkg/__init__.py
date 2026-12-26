@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any, Callable, Union, cast
 
 from . import types
@@ -9,6 +10,9 @@ from . import types
 if TYPE_CHECKING:
     from . import types as kinds
     from .types import Given, Key, Nodes, Value
+    from .types import Node as Stopgap
+else:
+    Stopgap = None
 
 
 class NewName(Exception):  # a new name for text, imported only for the type checker
@@ -169,6 +173,42 @@ class FirstOnly(Exception):
     def __init__(self, *parts):
         super().__init__(parts[0])
         self.message = parts[0]
+
+
+class TwoPlaces(Exception):  # the second one is kept in another shape
+    def __init__(self, *parts):
+        super().__init__("x")
+        self.cause = parts[0]
+        self.by = {parts[1]: 1} if len(parts) > 1 else None
+
+
+class Stopped(Exception):  # the name is None while the program runs
+    def __init__(self, node: Stopgap | None):
+        super().__init__("x")
+        self.node = node
+
+
+class NoKey(type):  # its classes cannot be keys of a dict
+    def __eq__(cls, other):
+        return cls is other
+
+
+@dataclasses.dataclass
+class Data(metaclass=NoKey):
+    node: types.Node
+
+
+class KeepsData(Exception):
+    def __init__(self, data: list[Data] = (), node: types.Node = None):
+        super().__init__("x")
+        self.data, self.node = data, node
+
+
+def two_places(node: types.Node):
+    try:
+        return node.text
+    except ValueError as err:
+        raise TwoPlaces(err, node)
 
 
 def by_place(number, node: types.Node):

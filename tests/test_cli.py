@@ -275,6 +275,9 @@ def test_names_of_other_modules_and_places_of_arguments():
         "Filled": {"args": "of type Node"},
         "AfterText": {"nodes": "of type Node"},
         "FirstOnly": {"args": "of type Node"},
+        "TwoPlaces": {"args": "of type Node"},
+        "Stopped": {"node": "of type Node"},
+        "KeepsData": {"data": "of type Data", "node": "of type Node"},
     }
 
 
