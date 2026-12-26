@@ -29,8 +29,7 @@ from ._check import state
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
 MISSING = object()  # a name that stands for nothing known
 _TYPING: dict = {}  # id of a module -> what `_for_typing` found
-_SURE: dict = {}  # id of a module -> the same, only of `if TYPE_CHECKING:`
-_FOR_TYPING = ("TYPE_CHECKING", "typing.TYPE_CHECKING", "t.TYPE_CHECKING")
+_SURE: dict = {}  # id of a module -> the same, only of `if TYPE_CHECKING:`, also what is not loaded
 _NAMES: dict = {}  # id of a module -> what its annotations can name
 _FIELDS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_fields` found)
 _INSIDE: dict = {}  # (id of a class that only holds data, depth) -> the verdict on its fields
@@ -90,13 +89,19 @@ def is_a(value, kinds) -> bool:
     return issubclass(type(value), kinds)
 
 
+def _key(name_or_class):
+    """Stands for it in a comparison: a class may refuse to be compared or to be a key."""
+    return name_or_class if is_a(name_or_class, str) else id(name_or_class)
+
+
 def worst(verdicts):
     """object before unknown before plain. Of the unknown ones an exception comes first."""
     seen = [v for v in verdicts if v]
     if all(verdict[0] != OBJECT for verdict in seen):
         held = [v[1] for v in seen if v[0] == UNKNOWN and isinstance(v[1], AnException)]
         if held:
-            return UNKNOWN, AnException(dict.fromkeys(c for h in held for c in h.classes), held[0])
+            classes = {_key(c): c for h in held for c in h.classes}
+            return UNKNOWN, AnException(classes.values(), held[0])
     for wanted in (OBJECT, UNKNOWN):
         for verdict in seen:
             if verdict[0] == wanted:
@@ -147,7 +152,8 @@ def _for_typing(module) -> dict:
     sure: dict = {}
     while todo:
         node = todo.pop()
-        if isinstance(node, ast.If) and ast.unparse(node.test) in _FOR_TYPING:
+        test = getattr(node, "test", None) if isinstance(node, ast.If) else None
+        if getattr(test, "attr", getattr(test, "id", "")) == "TYPE_CHECKING":
             for inner in node.body:
                 if isinstance(inner, (ast.Import, ast.ImportFrom)):
                     sure.update(imported(module, inner))
@@ -155,7 +161,7 @@ def _for_typing(module) -> dict:
             todo += ast.iter_child_nodes(node)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             found.update({k: v for k, v in imported(module, node).items() if v is not MISSING})
-    _SURE[id(module)] = {k: v for k, v in sure.items() if v is not MISSING}
+    _SURE[id(module)] = sure
     return found
 
 
@@ -164,9 +170,13 @@ def _names(module) -> dict:
     if not is_a(module, types.ModuleType):
         return {}
     if id(module) not in _NAMES:
-        # `Node = None` for the time when the program runs says nothing about the type.
-        real = {k: v for k, v in vars(module).items() if v is not None}
-        _NAMES[id(module)] = {**_for_typing(module), **real, **_SURE.get(id(module), {})}
+        found = _for_typing(module)
+        sure = _SURE.get(id(module), {})
+        told = {k: v for k, v in {**found, **sure}.items() if v is not None and v is not MISSING}
+        # `Node = None` beside `if TYPE_CHECKING:` says nothing about the type. Any other value
+        # is what the program works with, whatever the type checker is told.
+        real = {k: v for k, v in vars(module).items() if v is not None or k not in sure}
+        _NAMES[id(module)] = {**told, **real}
     return _NAMES[id(module)]
 
 
@@ -653,7 +663,8 @@ def carried(cls: type) -> dict:
                     names = _own(traced[0]) if traced else []
                     for name in names:
                         add(name, verdict)
-                    (named if names else lost).append((verdict, getattr(verdict[1], "classes", ())))
+                    same = [_key(c) for c in getattr(verdict[1], "classes", ())]
+                    (named if names else lost).append((verdict, same))
             for verdict in [v for v in lost if v not in named]:
                 add("args", verdict[0])
             continue

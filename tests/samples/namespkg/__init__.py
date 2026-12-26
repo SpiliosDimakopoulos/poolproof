@@ -9,10 +9,17 @@ from . import types
 
 if TYPE_CHECKING:
     from . import types as kinds
-    from .types import Given, Key, Nodes, Value
+    from .types import Absent, Given, Key, Nodes, Value
+    from .types import Absent as Faster
     from .types import Node as Stopgap
 else:
     Stopgap = None
+
+Faster = types.Absent or types.Node
+try:
+    from no_such_package import Array
+except ImportError:
+    Array = None
 
 
 class NewName(Exception):  # a new name for text, imported only for the type checker
@@ -202,6 +209,24 @@ class KeepsData(Exception):
     def __init__(self, data: list[Data] = (), node: types.Node = None):
         super().__init__("x")
         self.data, self.node = data, node
+
+
+class OneOfTwo(Exception):  # the type checker is told another name than the program uses
+    def __init__(self, node: Faster):
+        super().__init__("x")
+        self.node = node
+
+
+class NeverThere(Exception):  # its name is None also where it is imported from
+    def __init__(self, node: Absent):
+        super().__init__("x")
+        self.node = node
+
+
+class NotInstalled(Exception):  # nobody can pass one
+    def __init__(self, array: Array = None):
+        super().__init__("x")
+        self.array = array
 
 
 def two_places(node: types.Node):
