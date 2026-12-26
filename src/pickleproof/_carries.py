@@ -52,6 +52,7 @@ _WAYS = {
     "__reduce__",
     "__getstate__",
 }  # sorted backwards, pickle asks in this order
+_LIBRARY = ("collections", "collections.abc", "typing")
 _OPEN_FILES = (io.FileIO, io.TextIOWrapper, io.BufferedReader, io.BufferedWriter)
 _OPEN_FILES += (io.BufferedRandom, io.BufferedRWPair)
 # Reading one of these from a value does not show that it is an object of its own.
@@ -200,7 +201,18 @@ def _makes_inside(tp, depth: int = 0) -> bool:
     parts = typing.get_args(tp) if depth < 8 and typing.get_origin(tp) is not typing.Literal else ()
     if hasattr(tp, "__metadata__"):
         parts = parts[:1]  # the rest of Annotated is not about the type
-    return _makes(tp) or any(_makes_inside(part, depth + 1) for part in parts)
+    own = _holds_more(typing.get_origin(tp) or tp)
+    return own or _makes(tp) or any(_makes_inside(part, depth + 1) for part in parts)
+
+
+def _holds_more(cls) -> bool:
+    """Whether a class only has the methods of a container, as the Request of starlette, which is a
+    mapping and keeps much more than its keys."""
+    if not is_a(cls, type) or not issubclass(cls, _CONTAINERS) or issubclass(cls, _BY_VALUE):
+        return False
+    if issubclass(cls, (dict, list, tuple, set, frozenset)) or cls.__module__ in _LIBRARY:
+        return False
+    return not any(_WAYS & set(vars(k)) for k in cls.__mro__ if k is not object)
 
 
 def _not_there(node) -> bool:
@@ -310,19 +322,16 @@ def _refuses(cls: type) -> bool:
     if any(cls is kind for kind in _OPEN_FILES):
         return True
     way = next(vars(cls)[name] for name in sorted(_WAYS, reverse=True) if name in vars(cls))
-    home = cls.__module__ if is_a(cls.__module__, str) else ""
+    homes = [str(getattr(k, "__module__", "")) for k in cls.__mro__]
     if getattr(way, "__name__", "") == "__reduce_cython__":
         # Cython gives every class this method. It works when this function stands beside it.
-        module = sys.modules.get(home)
+        module = sys.modules.get(homes[0])
         return module is not None and f"__pyx_unpickle_{cls.__name__}" not in vars(module)
-    if home.partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
+    if homes[0].partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
         return True  # the headers of aiohttp, in C
     if not is_a(way, types.FunctionType):
         return False
-    if (
-        home in ("multiprocessing.pool", "multiprocessing.queues")
-        or "assert_spawning" in way.__code__.co_names
-    ):
+    if any(re.fullmatch(r"multiprocess(ing)?\.(pool|queues|synchronize)", h) for h in homes):
         return True  # what multiprocessing sends only while it starts a process
     if "NotImplementedError" in way.__code__.co_names:
         return False  # the last is for the classes below it to write
@@ -387,7 +396,7 @@ def _by_word(word: str, names: dict, depth: int) -> tuple:
     value = names.get(first, vars(builtins).get(first, MISSING))
     for part in rest:
         value = member(value, part)
-    if value is not MISSING and not _makes(value):
+    if value is not MISSING and not (_makes(value) or _holds_more(value)):
         return by_type(value, depth + 1)
     name = word.rpartition(".")[2]
     if name.endswith(("Error", "Exception", "Warning")):

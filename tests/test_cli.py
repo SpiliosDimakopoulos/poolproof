@@ -288,11 +288,16 @@ def test_names_of_other_modules_and_places_of_arguments():
         },
         "MadeByModule": {"lock": "of type allocate_lock", "others": "of type allocate_lock"},
         "WrittenInC": {
-            "view": "of type mappingproxy",
+            "view": "of type MappingProxyType",
             "rows": "of type Row",
             "shut": "of type Shut",
         },
-        "OnlyAtTheStart": {"queue": "of type Queue", "pool": "of type ThreadPool"},
+        "MoreThanItsKeys": {"request": "of type Request"},
+        "OnlyAtTheStart": {
+            "queue": "of type Queue",
+            "other": "of type JoinableQueue",
+            "pool": "of type ThreadPool",
+        },
         "Refuses": {"link": "of type socket", "file": "of type TextIOWrapper"},
         "NotLoaded": {"record": "of type Record"},
         "Stopgaps": {

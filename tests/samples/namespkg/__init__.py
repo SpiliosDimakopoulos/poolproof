@@ -9,16 +9,17 @@ from . import types
 
 if TYPE_CHECKING:
     import _thread
+    from collections.abc import MutableMapping
     from _thread import allocate_lock as Lock  # a function, as Lock is before Python 3.13
     from io import TextIOWrapper
     from multiprocessing.pool import ThreadPool
-    from multiprocessing.queues import Queue
+    from multiprocessing.queues import JoinableQueue, Queue
     from socket import socket
     from sqlite3 import Row
     from types import MappingProxyType
 
     from . import types as kinds
-    from .types import Absent, Given, Key, Nodes, Open, Shut, Value
+    from .types import Absent, Given, Key, Nodes, Open, Request, Shut, Value
     from .types import Absent as Faster
     from .types import Node as Stopgap
 else:
@@ -287,9 +288,15 @@ class Refuses(Exception):  # both have a method for pickle, and it raises
 
 
 class OnlyAtTheStart(Exception):  # these are sent only while a process starts, or never
-    def __init__(self, queue: Queue | None, pool: ThreadPool | None = None):
+    def __init__(self, queue: Queue, other: JoinableQueue = None, pool: ThreadPool = None):
         super().__init__("x")
-        self.queue, self.pool = queue, pool
+        self.queue, self.other, self.pool = queue, other, pool
+
+
+class MoreThanItsKeys(Exception):  # the first is a mapping and keeps a function too
+    def __init__(self, request: Request | None, keys: MutableMapping[str, str] | None = None):
+        super().__init__("x")
+        self.request, self.keys = request, keys
 
 
 class WrittenInC(Exception):  # it has the methods of a container, and pickle refuses it
