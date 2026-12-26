@@ -310,13 +310,21 @@ def _refuses(cls: type) -> bool:
     if any(cls is kind for kind in _OPEN_FILES):
         return True
     way = next(vars(cls)[name] for name in sorted(_WAYS, reverse=True) if name in vars(cls))
+    home = cls.__module__ if is_a(cls.__module__, str) else ""
     if getattr(way, "__name__", "") == "__reduce_cython__":
         # Cython gives every class this method. It works when this function stands beside it.
-        module = sys.modules.get(cls.__module__)
+        module = sys.modules.get(home)
         return module is not None and f"__pyx_unpickle_{cls.__name__}" not in vars(module)
-    if cls.__module__.partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
+    if home.partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
         return True  # the headers of aiohttp, in C
-    if not is_a(way, types.FunctionType) or "NotImplementedError" in way.__code__.co_names:
+    if not is_a(way, types.FunctionType):
+        return False
+    if (
+        home in ("multiprocessing.pool", "multiprocessing.queues")
+        or "assert_spawning" in way.__code__.co_names
+    ):
+        return True  # what multiprocessing sends only while it starts a process
+    if "NotImplementedError" in way.__code__.co_names:
         return False  # the last is for the classes below it to write
     for step in dis.get_instructions(way):
         if step.opname == "RAISE_VARARGS":

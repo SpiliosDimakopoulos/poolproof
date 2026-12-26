@@ -11,6 +11,8 @@ if TYPE_CHECKING:
     import _thread
     from _thread import allocate_lock as Lock  # a function, as Lock is before Python 3.13
     from io import TextIOWrapper
+    from multiprocessing.pool import ThreadPool
+    from multiprocessing.queues import Queue
     from socket import socket
     from sqlite3 import Row
     from types import MappingProxyType
@@ -282,6 +284,12 @@ class Refuses(Exception):  # both have a method for pickle, and it raises
     def __init__(self, link: socket | None, file: TextIOWrapper | None = None):
         super().__init__("x")
         self.link, self.file = link, file
+
+
+class OnlyAtTheStart(Exception):  # these are sent only while a process starts, or never
+    def __init__(self, queue: Queue | None, pool: ThreadPool | None = None):
+        super().__init__("x")
+        self.queue, self.pool = queue, pool
 
 
 class WrittenInC(Exception):  # it has the methods of a container, and pickle refuses it

@@ -292,6 +292,7 @@ def test_names_of_other_modules_and_places_of_arguments():
             "rows": "of type Row",
             "shut": "of type Shut",
         },
+        "OnlyAtTheStart": {"queue": "of type Queue", "pool": "of type ThreadPool"},
         "Refuses": {"link": "of type socket", "file": "of type TextIOWrapper"},
         "NotLoaded": {"record": "of type Record"},
         "Stopgaps": {

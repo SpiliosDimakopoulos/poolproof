@@ -1,3 +1,5 @@
+import multiprocessing.pool
+import multiprocessing.queues
 import sqlite3  # noqa: F401
 from typing import List, NewType, Union
 
