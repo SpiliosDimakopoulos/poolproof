@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Any, Callable, Union, cast
 from . import types
 
 if TYPE_CHECKING:
+    import _thread
     from _thread import allocate_lock as Lock  # a function, as Lock is before Python 3.13
     from io import TextIOWrapper
     from socket import socket
+    from types import MappingProxyType
 
     from . import types as kinds
     from .types import Absent, Given, Key, Nodes, Value
@@ -269,10 +271,22 @@ class MadeByFunction(Exception):
         self.lock, self.other, self.then = lock, other, then
 
 
+class MadeByModule(Exception):
+    def __init__(self, lock: _thread.allocate_lock, others: list[_thread.allocate_lock] = ()):
+        super().__init__("x")
+        self.lock, self.others = lock, others
+
+
 class Refuses(Exception):  # both have a method for pickle, and it raises
     def __init__(self, link: socket | None, file: TextIOWrapper | None = None):
         super().__init__("x")
         self.link, self.file = link, file
+
+
+class WrittenInC(Exception):  # it has the methods of a container, and pickle refuses it
+    def __init__(self, view: MappingProxyType):
+        super().__init__("x")
+        self.view = view
 
 
 class NotLoaded(Exception):  # the package is there, only the name is not

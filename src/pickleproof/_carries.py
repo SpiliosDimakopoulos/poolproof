@@ -45,6 +45,11 @@ _BY_VALUE += (datetime.tzinfo, re.Pattern)
 _CONTAINERS = (dict, list, tuple, set, frozenset, abc.Mapping, abc.Collection)
 _ABSTRACT = (abc.Iterable, abc.Collection, abc.Sequence, abc.Container, abc.Sized, abc.Hashable)
 _ABSTRACT += (os.PathLike,)
+_WAYS = {
+    "__reduce_ex__",
+    "__reduce__",
+    "__getstate__",
+}  # sorted backwards, pickle asks in this order
 _OPEN_FILES = (io.FileIO, io.TextIOWrapper, io.BufferedReader, io.BufferedWriter)
 _OPEN_FILES += (io.BufferedRandom, io.BufferedRWPair)
 # Reading one of these from a value does not show that it is an object of its own.
@@ -189,6 +194,11 @@ def _makes(value) -> bool:
     return is_a(value, kinds) and not hasattr(value, "__supertype__")
 
 
+def _makes_inside(tp, depth: int = 0) -> bool:
+    parts = typing.get_args(tp) if depth < 8 and typing.get_origin(tp) is not typing.Literal else ()
+    return _makes(tp) or any(_makes_inside(part, depth + 1) for part in parts)
+
+
 def _not_there(node) -> bool:
     """Whether nothing of the package that is imported is loaded, so that it is not installed."""
     if isinstance(node, ast.ImportFrom):
@@ -267,24 +277,30 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
             _INSIDE[id(base), depth] = inner
         inner = _INSIDE[id(base), depth]
         return (OBJECT, name) if inner[0] == OBJECT else inner
-    if issubclass(base, _CONTAINERS) or any(base is a for a in _ABSTRACT):
+    holds = issubclass(base, _CONTAINERS) and not _only_c(base)
+    if holds or any(base is a for a in _ABSTRACT):
         return worst([(PLAIN, ""), *(by_type(a, depth + 1, module) for a in args if a is not ...)])
     for klass in base.__mro__:
-        if klass is not object and {"__reduce__", "__reduce_ex__", "__getstate__"} & set(
-            vars(klass)
-        ):
+        if klass is not object and _WAYS & set(vars(klass)):
             if not _refuses(klass):
                 return PLAIN, ""  # its author has thought of pickle
             break
     return OBJECT, name
 
 
+def _only_c(cls: type) -> bool:
+    """Whether it is written in C and brings nothing for pickle, as an element of lxml, which has
+    the methods of a container."""
+    if cls.__flags__ & 1 << 9 or issubclass(cls, (dict, list, tuple, set, frozenset)):
+        return False  # the flag is on every class that Python code makes
+    return not any(_WAYS & set(vars(k)) for k in cls.__mro__ if k is not object)
+
+
 def _refuses(cls: type) -> bool:
     """Whether what a class does when it is pickled is to raise, as a socket or an open file."""
     if any(cls is kind for kind in _OPEN_FILES):
         return True
-    ways = ("__reduce_ex__", "__reduce__", "__getstate__")
-    way = next(vars(cls)[name] for name in ways if name in vars(cls))
+    way = next(vars(cls)[name] for name in sorted(_WAYS, reverse=True) if name in vars(cls))
     if not is_a(way, types.FunctionType) or "NotImplementedError" in way.__code__.co_names:
         return False  # the last is for the classes below it to write
     for step in dis.get_instructions(way):
@@ -320,15 +336,19 @@ def _fields(cls: type):
 def by_text(text: str, module=None, depth: int = 0) -> tuple:
     """The verdict for an annotation as it is written, which may name what is not imported."""
     names = _names(module)
+    bare = re.sub(r"Literal\[[^]]*\]|(['\"])(.*?)\1", r" \2 ", text)
+    words = set(re.findall(r"[A-Za-z_][\w.]*", bare))
     if names:
         try:
             meant = eval(text, names) if text != "None" else None
+            here, firsts = vars(module), {w.partition(".")[0] for w in words}
+            told = any(w in names and names[w] is not here.get(w) for w in firsts)
+            if told and _makes_inside(meant):
+                raise TypeError("a function is no type")  # its name says more
             # Only a name for another text counts as a step, as it may lead back to itself.
             return by_type(meant, depth + isinstance(meant, str), module)
         except Exception:
             pass
-    bare = re.sub(r"Literal\[[^]]*\]|(['\"])(.*?)\1", r" \2 ", text)
-    words = set(re.findall(r"[A-Za-z_][\w.]*", bare))
     last = {w.rpartition(".")[2] for w in words}
     if last <= _PLAIN_WORDS:
         return PLAIN, ""
