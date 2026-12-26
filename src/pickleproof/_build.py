@@ -27,6 +27,7 @@ class Endless(Exception):
 _DEEPEST = 20  # a made-up object in a made-up object in ...
 _MOST = 10_000  # answers of made-up objects while one exception is made
 _answers = None  # how many it were, None if no exception is being made
+_known: dict = {}  # name of an argument -> {way to an answer: the answer}, see `_as_received`
 
 
 def _make(cls, /, *args, **kwargs):
@@ -42,36 +43,48 @@ def _make(cls, /, *args, **kwargs):
 
 
 class StandIn:
-    """Stands for a response, a node or another object: has any attribute and can be pickled."""
+    """Stands for a response, a node or another object: has any attribute and can be pickled.
 
-    def __init__(self, name="v", deep=0):
-        self.__dict__.update(_name=name, _deep=deep)
+    `known` has the answers that are not another stand-in, by the way to them: ("args", "[]").
+    """
+
+    def __init__(self, name="v", deep=0, known=None):
+        self.__dict__.update(_name=name, _deep=deep, _known=known or {}, _way=())
 
     def __reduce__(self):
-        return StandIn, (self.__dict__.get("_name", "v"), self.__dict__.get("_deep", 0))
+        mine = self.__dict__
+        return StandIn, (mine.get("_name", "v"), mine.get("_deep", 0), mine.get("_known"))
 
-    def _answer(self, name):
+    def _answer(self, name, step):
         """What is found in it. The last one holds None, so that `while op: op = op.parent` ends."""
         global _answers
         if _answers is not None:
             _answers += 1
             if _answers > _MOST:
                 raise Endless("a loop over a made-up object does not end")
+        known = self.__dict__.get("_known") or {}
+        if (step,) in known:
+            return known[(step,)]
         deep = self.__dict__.get("_deep", 0) + 1
-        return StandIn(name, deep) if deep <= _DEEPEST else None
+        if deep > _DEEPEST:
+            return None
+        found = StandIn(name, deep, {way[1:]: v for way, v in known.items() if way[0] == step})
+        found.__dict__["_way"] = (*self.__dict__.get("_way", ()), step)
+        found.__dict__["_root"] = self.__dict__.get("_root", self)
+        return found
 
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
-        return self._answer(name)
+        return self._answer(name, name)
 
     def __call__(self, *args, **kwargs):
-        return self._answer("v")
+        return self._answer("v", "()")
 
     def __getitem__(self, key):
         if isinstance(key, int) and key > 0:
             raise IndexError(key)
-        return self._answer("v")
+        return self._answer("v", "[]")
 
     def __iter__(self):
         return iter(())
@@ -157,18 +170,106 @@ _EXC_NAMES = {
 }
 
 
-def _http(name: str, annotation: str):
+class Hints(dict):
+    """The annotations of a function that can be evaluated."""
+
+    def __init__(self, func, found):
+        super().__init__(found)
+        self.func = func
+
+    def told(self) -> dict:
+        """Also those that only the type checker can evaluate."""
+        if "told" not in self.__dict__:
+            from ._carries import _names
+
+            names = _names(sys.modules.get(getattr(self.func, "__module__", None)))
+            self.__dict__["told"] = {**_evaluated(self.func, names), **self}
+        return self.__dict__["told"]
+
+
+def _classes(tp) -> list:
+    """The classes that an annotation names, without None."""
+    if typing.get_origin(tp) is typing.Annotated:
+        return _classes(typing.get_args(tp)[0])
+    if _is_union(tp):
+        return [c for arg in typing.get_args(tp) for c in _classes(arg)]
+    base = typing.get_origin(tp) or tp
+    return [base] if isinstance(base, type) and base is not type(None) else []
+
+
+def _library(tp):
+    """`httpx` or `requests` if it is a class of theirs, "" if of another, None if not known."""
+    classes = _classes(tp)
+    for cls in classes:
+        for klass in cls.__mro__:
+            if klass.__module__.partition(".")[0] in ("httpx", "requests"):
+                return klass.__module__.partition(".")[0]
+    return "" if classes and object not in classes else None
+
+
+def _http(name: str, annotation: str, library=None):
     """A real httpx or requests object where the package uses one."""
     is_request = name in ("request", "req") or annotation.endswith("Request")
     if not (is_request or name in ("response", "resp") or annotation.endswith("Response")):
         return None
     httpx, requests = sys.modules.get("httpx"), sys.modules.get("requests")
-    if httpx is not None and "requests" not in annotation:
+    if httpx is not None and "requests" not in annotation and library != "requests":
         request = httpx.Request("GET", "http://localhost/")
         return request if is_request else httpx.Response(400, request=request)
     if requests is not None:
-        return requests.PreparedRequest() if is_request else requests.Response()
-    return StandIn(name)
+        request = requests.Request("GET", "http://localhost/").prepare()
+        if is_request:
+            return request
+        response = requests.Response()
+        response.status_code, response.reason = 400, "Bad Request"
+        response.url, response.request = request.url, request
+        return response
+    return _stand_in(name)
+
+
+def _stand_in(name: str) -> StandIn:
+    return StandIn(name, 0, _known.get(name.lower()))
+
+
+def _is_union(tp) -> bool:
+    origin = typing.get_origin(tp)
+    return origin is typing.Union or getattr(origin, "__name__", "") == "UnionType"
+
+
+def _parts(cls: type) -> dict:
+    """The annotations of what an object of the class has, as far as they are written down.
+
+    An argument of its __init__ counts for the attribute of that name, and what a method returns
+    for the method.
+    """
+    found: dict = {}
+    for klass in cls.__mro__[::-1]:
+        if klass.__module__ == "builtins":
+            continue
+        init = vars(klass).get("__init__")
+        if inspect.isfunction(init):
+            found.update(_hints(init).told())
+        found.update(_hints(klass).told())
+        for name, value in vars(klass).items():
+            func = getattr(value, "fget", None) or getattr(value, "func", None) or value
+            if inspect.isfunction(func) and not name.startswith("__"):
+                hints = _hints(func).told()
+                found.pop(name, None)
+                if "return" in hints:
+                    found[name] = hints["return"]
+    found.pop("return", None)
+    return found
+
+
+def _with_parts(tp, name: str) -> StandIn:
+    """A stand-in whose attributes are what the class of the annotation says."""
+    known = {}
+    for cls in _classes(tp)[:1]:
+        for part, hint in _parts(cls).items():
+            value = _from_type(hint, part, ())
+            if value is not None and type(value) is not StandIn and _pickles(value):
+                known[(part,)] = 1 if type(value) is int else value  # may be a place in a text
+    return StandIn(name, 0, known)
 
 
 def _from_type(tp, name: str, keys):
@@ -178,9 +279,7 @@ def _from_type(tp, name: str, keys):
     if tp is typing.Any:
         return None
     origin = typing.get_origin(tp)
-    if origin is typing.Union or (
-        origin is not None and getattr(origin, "__name__", "") == "UnionType"
-    ):
+    if _is_union(tp):
         for arg in typing.get_args(tp):
             if arg is not type(None):
                 value = _from_type(arg, name, keys)
@@ -224,7 +323,7 @@ def _from_type(tp, name: str, keys):
         return ("value", "value")
     if issubclass(base, (set, frozenset, abc.Set)):
         return base(["v"]) if base in (set, frozenset) else {"v"}
-    return StandIn(name)
+    return _stand_in(name)
 
 
 def _guess(param: inspect.Parameter, hints: dict, plan: str, keys):
@@ -235,16 +334,24 @@ def _guess(param: inspect.Parameter, hints: dict, plan: str, keys):
         if raw is param.empty
         else (raw if isinstance(raw, str) else getattr(raw, "__name__", str(raw)))
     )
+    hint = hints.get(param.name)
+    if plan == "parts":
+        hint = hints.told().get(param.name) if isinstance(hints, Hints) else hint
+    library = _library(hint)
     # "response" may be that of another library, such as httplib2: the last plans take none of ours.
-    value = _http(name, text) if text or plan != "bytes" else None
-    if value is None and param.name in hints:
-        value = _from_type(hints[param.name], name, keys)
+    value = None
+    if plan == "words" or (library != "" and (text or plan != "bytes")):
+        value = _http(name, text, library)
+    if value is None and hint is not None:
+        value = _from_type(hint, name, keys)
+        if plan == "parts" and type(value) is StandIn:
+            return _with_parts(hint, name)
     if value is not None and not (plan == "stand-ins" and isinstance(value, str)):
         return value
     if plan == "stand-ins":
-        return StandIn(name)
+        return _stand_in(name)
     if plan == "bytes":
-        return b"v" if name in ("content", "body", "data", "raw", "payload") else StandIn(name)
+        return b"v" if name in ("content", "body", "data", "raw", "payload") else _stand_in(name)
     if plan == "lists":
         return ["value", "value"]
     if plan == "ints":
@@ -281,6 +388,9 @@ def _guess(param: inspect.Parameter, hints: dict, plan: str, keys):
 
 
 _PLANS = ("plain", "stand-ins", "dicts", "lists", "ints", "errors", "types", "bytes", "bare")
+# For what is not built until then: objects with the parts that their class names, and `Response`
+# as that of httpx or requests although the annotation says otherwise.
+_PLANS += ("parts", "words")
 
 
 def _constructor(cls: type):
@@ -330,7 +440,47 @@ def _pickles(value) -> bool:
 
 def _value(param, hints, plan, keys):
     value = _guess(param, hints, plan, keys)
-    return value if _pickles(value) else StandIn(param.name)
+    return value if _pickles(value) else _stand_in(param.name)
+
+
+def _as_received(exc, params, hints, again):
+    """The exception as `again()` makes it with plain values where `exc.args` has made-up objects.
+
+    With `super().__init__(response.message)` the class gets the message when it is unpickled, not
+    a response. A made-up object would hide that: it has any attribute, and so has its message.
+    """
+    global _known
+    by_name = {p.name.lower(): p for p in params}
+    known: dict = {}
+    for value in BaseException.args.__get__(exc):
+        way = value.__dict__.get("_way") if type(value) is StandIn else None
+        if not way:
+            continue
+        name = value.__dict__["_root"].__dict__["_name"].lower()
+        param = by_name.get(name)
+        tp = hints.told().get(param.name) if param is not None else None
+        for step in way:
+            if step != "()":  # what a method returns stands for the method
+                classes = _classes(tp)
+                if classes and issubclass(classes[0], abc.Collection) and typing.get_args(tp):
+                    tp = typing.get_args(tp)[-1]
+                    if step == "[]":
+                        continue
+                    classes = _classes(tp)
+                tp = _parts(classes[0]).get(step) if classes else None
+        plain = _from_type(tp, name, ()) if tp is not None else None
+        if type(plain) is not StandIn:  # an object may well have what the class asks for
+            plain = "value" if plain is None or not _pickles(plain) else plain
+            known.setdefault(name, {})[way] = plain
+    if not known:
+        return exc
+    _known = known
+    try:
+        return again()
+    except Exception:
+        return exc
+    finally:
+        _known = {}
 
 
 def _attempt(cls, func, params, hints, plan, optional, given=None):
@@ -372,21 +522,21 @@ def _attempt(cls, func, params, hints, plan, optional, given=None):
             keys.append(key)
 
 
-def _hints(func) -> dict:
+def _hints(func) -> Hints:
     try:
-        return typing.get_type_hints(func)
+        return Hints(func, typing.get_type_hints(func))
     except Exception:
-        hints = {}
-        for name, value in getattr(func, "__annotations__", {}).items():
-            try:  # one unresolvable name must not hide the others
-                hints[name] = (
-                    eval(value, vars(sys.modules[func.__module__]))
-                    if isinstance(value, str)
-                    else value
-                )
-            except Exception:
-                pass
-        return hints
+        return Hints(func, _evaluated(func, vars(sys.modules.get(func.__module__, typing))))
+
+
+def _evaluated(func, names: dict) -> dict:
+    hints = {}
+    for name, value in getattr(func, "__annotations__", {}).items():
+        try:  # one unresolvable name must not hide the others
+            hints[name] = eval(value, dict(names)) if isinstance(value, str) else value
+        except Exception:
+            pass
+    return hints
 
 
 def called(cls: type, how: str):
@@ -431,7 +581,7 @@ def called(cls: type, how: str):
                 # Read again for each try, because the class may change a list.
                 return ast.literal_eval(value) if isinstance(value, ast.AST) else value
 
-            try:
+            def again(fill=fill):
                 return _make(
                     cls,
                     *[fill(v, slots[i] if i < len(slots) else rest) for i, v in enumerate(args)],
@@ -442,6 +592,9 @@ def called(cls: type, how: str):
                         for k, v in kwargs.items()
                     },
                 )
+
+            try:
+                return _as_received(again(), params, hints, again)
             except KeyError as err:
                 key = err.args[0] if err.args else None
                 if not isinstance(key, str) or key in keys:
@@ -490,11 +643,18 @@ def _ways(cls: type):
         yield "required", cls(*_builtin_args(cls))
         return
     hints = _hints(func)
+
+    def attempt(plan, optional):
+        def again():
+            return _attempt(cls, func, params, hints, plan, optional)
+
+        return _as_received(again(), params, hints, again)
+
     first, plan = None, None
     errors = []
     for plan in _PLANS:
         try:
-            first = _attempt(cls, func, params, hints, plan, ())
+            first = attempt(plan, ())
             break
         except Exception as err:
             errors.append(f"{type(err).__name__}: {err}")
@@ -504,14 +664,14 @@ def _ways(cls: type):
     if names:
         for try_plan in [plan] if first is not None else _PLANS:
             try:
-                yield "optional", _attempt(cls, func, params, hints, try_plan, names)
+                yield "optional", attempt(try_plan, names)
                 return
             except Exception:
                 pass
         chosen, full = [], None
         for name in names[:12]:
             try:
-                full = _attempt(cls, func, params, hints, plan, [*chosen, name])
+                full = attempt(plan, [*chosen, name])
                 chosen.append(name)
             except Exception:
                 pass

@@ -113,3 +113,38 @@ class Joined(Exception):
 
 def test_a_joined_list_is_seen():
     assert check(dict(build(Joined))["required"]).changes == ["message"]
+
+
+@pytest.mark.parametrize("name, outcome, why", [
+    ("OwnResponse", CRASH, "'str' object has no attribute 'error_message'"),
+    ("BadToken", CRASH, "missing 1 required keyword-only argument: 'token'"),
+    ("Unsupported", CRASH, "'str' object has no attribute 'error_message'"),
+    ("Untyped", CRASH, "'str' object has no attribute 'json'"),
+    ("TextToo", OK, ""),
+    ("KeepsNode", OK, ""),
+    ("OwnReduce", OK, ""),
+    ("KeepsFirst", OK, ""),
+])  # fmt: skip
+def test_made_from_an_object(name, outcome, why):
+    import objpkg
+
+    results = [check(exc) for _, exc in build(getattr(objpkg, name))]
+    assert results
+    assert {r.outcome for r in results} == {outcome}
+    assert all(why in r.error for r in results)
+
+
+def test_a_response_of_requests_has_its_request():
+    requests = pytest.importorskip("requests")
+
+    class NoReply(Exception):
+        def __init__(self, response: requests.Response, *args):
+            super().__init__(*args)
+            self.response = response
+
+        def __str__(self):
+            return f"{self.response.request.method}: {self.response.status_code >= 400}"
+
+    how, exc = next(build(NoReply))
+    assert type(exc.response) is requests.Response
+    assert str(exc) == "GET: True"

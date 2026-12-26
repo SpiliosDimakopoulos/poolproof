@@ -57,6 +57,12 @@
 - For a project that is tested as an installed copy, classes in its own installed tests are left out, and
   other packages of the same namespace, such as `google`, are dependencies.
 - The command no longer reads all installed distributions when no import failed, which could take long.
+- A class that passes on a part of its argument, as in `super().__init__(response.message)`, is made
+  again with a text there, or with the value that the annotation promises. Before, a made-up object
+  stood there and hid that the class cannot be rebuilt from it.
+- An argument annotated as a `Response` or `Request` of another library no longer gets that of httpx or
+  requests, and a made-up response of requests has its request and a status.
+- Where nothing else works, a made-up object has the parts that its class names, as text and numbers.
 
 ## 0.1.0
 
