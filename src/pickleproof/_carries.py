@@ -197,12 +197,30 @@ def _makes(value) -> bool:
     return is_a(value, kinds) and not hasattr(value, "__supertype__")
 
 
-def _makes_inside(tp, depth: int = 0) -> bool:
+def _makes_inside(tp, depth: int = 0, seen=None) -> bool:
+    """Whether a type names a function or a class that holds more than it shows, also as a field."""
+    base = typing.get_origin(tp) or tp
+    if _makes(tp) or _holds_more(base):
+        return True
+    seen = set() if seen is None else seen
     parts = typing.get_args(tp) if depth < 8 and typing.get_origin(tp) is not typing.Literal else ()
     if hasattr(tp, "__metadata__"):
         parts = parts[:1]  # the rest of Annotated is not about the type
-    own = _holds_more(typing.get_origin(tp) or tp)
-    return own or _makes(tp) or any(_makes_inside(part, depth + 1) for part in parts)
+    if depth < 8 and is_a(base, type) and id(base) not in seen:
+        seen.add(id(base))  # a class can have itself as a field
+        home = sys.modules.get(base.__module__) if is_a(base.__module__, str) else None
+        parts = (*parts, *(_meant(field, home) for field in _fields_of(base) or ()))
+    return any(_makes_inside(part, depth + 1, seen) for part in parts)
+
+
+def _meant(tp, module):
+    """What a field names, if it is still text."""
+    if is_a(tp, str):
+        try:
+            return eval(tp, _names(module))
+        except Exception:
+            pass
+    return tp
 
 
 def _holds_more(cls) -> bool:
@@ -283,9 +301,7 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
     if issubclass(base, BaseException):
         return UNKNOWN, AnException([base])
     name = f"of type {base.__qualname__}"
-    if id(base) not in _FIELDS:  # not every class can be a key
-        _FIELDS[id(base)] = base, _fields(base)
-    fields = _FIELDS[id(base)][1]
+    fields = _fields_of(base)
     if fields is not None:
         home = sys.modules.get(base.__module__)
         if (id(base), depth) not in _INSIDE:
@@ -333,6 +349,8 @@ def _refuses(cls: type) -> bool:
         return False
     if any(re.fullmatch(r"multiprocess(ing)?\.(pool|queues|synchronize)", h) for h in homes):
         return True  # what multiprocessing sends only while it starts a process
+    if "assert_spawning" in way.__code__.co_names:
+        return True  # the same: Value and Array, and the copies of billiard
     if "NotImplementedError" in way.__code__.co_names:
         return False  # the last is for the classes below it to write
     for step in dis.get_instructions(way):
@@ -341,6 +359,12 @@ def _refuses(cls: type) -> bool:
         if "JUMP" in step.opname or step.opname.startswith(("RETURN", "YIELD", "FOR_", "SETUP")):
             return False
     return False
+
+
+def _fields_of(cls: type):
+    if id(cls) not in _FIELDS:  # not every class can be a key
+        _FIELDS[id(cls)] = cls, _fields(cls)
+    return _FIELDS[id(cls)][1]
 
 
 def _fields(cls: type):
@@ -396,7 +420,7 @@ def _by_word(word: str, names: dict, depth: int) -> tuple:
     value = names.get(first, vars(builtins).get(first, MISSING))
     for part in rest:
         value = member(value, part)
-    if value is not MISSING and not (_makes(value) or _holds_more(value)):
+    if value is not MISSING and not _makes_inside(value):
         return by_type(value, depth + 1)
     name = word.rpartition(".")[2]
     if name.endswith(("Error", "Exception", "Warning")):

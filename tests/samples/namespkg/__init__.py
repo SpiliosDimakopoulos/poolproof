@@ -14,12 +14,13 @@ if TYPE_CHECKING:
     from io import TextIOWrapper
     from multiprocessing.pool import ThreadPool
     from multiprocessing.queues import JoinableQueue, Queue
+    from multiprocessing.sharedctypes import Synchronized
     from socket import socket
     from sqlite3 import Row
     from types import MappingProxyType
 
     from . import types as kinds
-    from .types import Absent, Given, Key, Nodes, Open, Request, Shut, Value
+    from .types import Absent, Context, Given, Key, Nodes, Open, Point, Request, Shut, Value
     from .types import Absent as Faster
     from .types import Node as Stopgap
 else:
@@ -293,10 +294,22 @@ class OnlyAtTheStart(Exception):  # these are sent only while a process starts, 
         self.queue, self.other, self.pool = queue, other, pool
 
 
+class SharedNumber(Exception):  # what Value of multiprocessing gives
+    def __init__(self, number: Synchronized):
+        super().__init__("x")
+        self.number = number
+
+
 class MoreThanItsKeys(Exception):  # the first is a mapping and keeps a function too
     def __init__(self, request: Request | None, keys: MutableMapping[str, str] | None = None):
         super().__init__("x")
         self.request, self.keys = request, keys
+
+
+class OneStepDown(Exception):  # the first has a request as a field, the second only text
+    def __init__(self, context: Context, point: Point = None):
+        super().__init__("x")
+        self.context, self.point = context, point
 
 
 class WrittenInC(Exception):  # it has the methods of a container, and pickle refuses it

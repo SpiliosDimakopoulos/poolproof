@@ -293,6 +293,8 @@ def test_names_of_other_modules_and_places_of_arguments():
             "shut": "of type Shut",
         },
         "MoreThanItsKeys": {"request": "of type Request"},
+        "OneStepDown": {"context": "of type Context"},
+        "SharedNumber": {"number": "of type Synchronized"},
         "OnlyAtTheStart": {
             "queue": "of type Queue",
             "other": "of type JoinableQueue",

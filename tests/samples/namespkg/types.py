@@ -1,7 +1,9 @@
 import multiprocessing.pool
 import multiprocessing.queues
+import multiprocessing.sharedctypes
 import sqlite3  # noqa: F401
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import List, NewType, Union
 
 
@@ -27,6 +29,18 @@ class Request(Mapping):
 
     def __len__(self):
         return 0
+
+
+@dataclass
+class Context:  # it can be made again, but what it holds cannot
+    request: Request
+    parent: "Context | None" = None
+
+
+@dataclass
+class Point:
+    x: int
+    label: str
 
 
 class Shut:  # as Cython writes a class that it cannot pickle
