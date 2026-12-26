@@ -29,8 +29,7 @@
   fails or keeps an object itself, also when the constructor says `msg: str` and the package passes an
   exception anyway. The report counts the classes where the source does not show what they keep.
 - "Depends on what it carries" knows names that a module imports only for the type checker, so a new name
-  for `str` is no object. If an argument may be an object or plain, and every call of the package passes
-  something plain, it is left out. Arguments like `*nodes` are named by the attribute that keeps them.
+  for `str` is no object. Arguments like `*nodes` are named by the attribute that keeps them.
   A function or generator that the package passes as `name: str` is named too.
 - A value whose class is made anew by a function, such as a lazy text of Django, is no longer a change.
 - `--write-baseline` writes the same bytes on Windows.

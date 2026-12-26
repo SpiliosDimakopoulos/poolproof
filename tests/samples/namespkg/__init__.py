@@ -29,7 +29,7 @@ class Quoted(Exception):
         self.key, self.node = key, node
 
 
-class AlwaysText(Exception):  # may be a node, but every call passes text
+class AlwaysText(Exception):  # may be a node: other calls than those that are found may pass one
     def __init__(self, reason: Value):
         super().__init__("x")
         self.reason = reason
@@ -126,54 +126,23 @@ def call_twice(function: Callable):
     raise NameOrFunction(function)
 
 
-def match(given):
-    either = 2 if given else 3
-    raise Doubled(either * given)
-
-
-class Doubled(AlwaysText):  # nobody knows what twice a thing is
-    pass
-
-
-class Another(AlwaysText):  # the module sets the name again
-    pass
-
-
-class ByClassMethod(AlwaysText):
-    @classmethod
-    def of(cls, node):
-        return cls(node)
-
-
-class ByOtherName(AlwaysText):
-    pass
-
-
-class InTable(AlwaysText):
-    pass
-
-
-class InFailed(AlwaysText):  # a module that does not import has a call too
-    pass
-
-
-class Often(AlwaysText):  # the calls of one class are read up to a limit
-    pass
-
-
-class StillText(AlwaysText):  # caught, asked for and derived from, but only called with text
-    pass
-
-
-class Below(StillText):
-    pass
-
-
 class Placed(Exception):  # each place on its own
     def __init__(self, *parts):
         super().__init__("x")
         self.message = parts[0]
         self.node = parts[1] if len(parts) > 1 else None
+
+
+class Last(Exception):  # which place it is depends on how many there are
+    def __init__(self, *parts):
+        super().__init__("x")
+        self.node = parts[-1]
+
+
+class OnlyTwo(Exception):
+    def __init__(self, *parts):
+        super().__init__("x")
+        self.node = parts[1] if len(parts) == 2 else None
 
 
 class FirstOnly(Exception):
@@ -182,241 +151,15 @@ class FirstOnly(Exception):
         self.message = parts[0]
 
 
-_current = None
-TABLE = {1: InTable}
-
-
-def set_current(node):
-    global _current
-    _current = node
-
-
-def all_text(number, node: types.Node):
-    try:
-        if number == 1:
-            raise Another(_current)
-        if number == 2:
-            raise ByClassMethod("x")
-        if number == 3:
-            raise ByOtherName("x")
-        if number == 4:
-            raise InTable("x")
-        if number == 5:
-            raise InFailed("x")
-        if number == 6:
-            raise StillText("x")
-        if number == 7:
-            raise Placed("x", node)
-        if number == 8:
-            raise FirstOnly("x", node)
-    except StillText as error:
-        if isinstance(error, (Below, StillText)):
-            raise Below("x")
-    other = ByOtherName
-    raise other(node)
-
-
-def often():
-    return [
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-        Often("x"),
-    ]
+def by_place(number, node: types.Node):
+    if number == 1:
+        raise Placed("x", node)
+    if number == 2:
+        raise Last("x", node)
+    if number == 3:
+        raise Last("x", node, "y")
+    if number == 4:
+        raise OnlyTwo("x", node)
+    if number == 5:
+        raise OnlyTwo("x", "y", "z")
+    raise FirstOnly("x", node)
