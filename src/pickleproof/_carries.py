@@ -13,7 +13,6 @@ import collections.abc as abc
 import dataclasses
 import datetime
 import enum
-import functools
 import inspect
 import itertools
 import os
@@ -29,8 +28,10 @@ from ._check import state
 
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
 MISSING = object()  # a name that stands for nothing known
+_TYPING: dict = {}  # id of a module -> what `_for_typing` found
 ARGS: dict = {}  # id of a class -> calls: (positional, by keyword), each (verdict, why)
 OPEN: set = set()  # ids of classes that are also called with *args or **kwargs
+ELSEWHERE: set = set()  # ids of classes that may also be called where it cannot be read
 SET: dict = {}  # id of a class -> {attribute: (verdict, why)}, set on it from outside
 
 _BY_VALUE = (str, bytes, bytearray, int, float, complex, bool, type(None), range, slice, type)
@@ -77,7 +78,7 @@ class AnException(str):
 
 
 class Perhaps(str):
-    """The reason why a value may be an object, though it may be a plain one as well."""
+    """The reason of a verdict that is not sure: an object that may be plain, or the other way round."""
 
 
 def is_a(value, kinds) -> bool:
@@ -86,7 +87,10 @@ def is_a(value, kinds) -> bool:
 
 
 def worst(verdicts):
-    """object before unknown before plain. Of the unknown ones an exception comes first."""
+    """object before unknown before plain. Of the unknown ones an exception comes first.
+
+    Of the plain ones, one that is not sure comes first.
+    """
     seen = [v for v in verdicts if v]
     if all(verdict[0] != OBJECT for verdict in seen):
         held = [v[1] for v in seen if v[0] == UNKNOWN and isinstance(v[1], AnException)]
@@ -96,7 +100,8 @@ def worst(verdicts):
         for verdict in seen:
             if verdict[0] == wanted:
                 return verdict
-    return seen[0] if seen else (UNKNOWN, "")
+    unsure = [verdict for verdict in seen if isinstance(verdict[1], Perhaps)]
+    return [*unsure, *seen, (UNKNOWN, "")][0]
 
 
 def member(owner, name: str):
@@ -126,11 +131,12 @@ def imported(module, node) -> dict:
     return found
 
 
-@functools.lru_cache(maxsize=None)
 def _for_typing(module) -> dict:
     """The names that the module imports under an `if`, such as `if TYPE_CHECKING:`."""
     path = vars(module).get("__file__")
-    found: dict = {}
+    if id(module) in _TYPING:
+        return _TYPING[id(module)]
+    found: dict = _TYPING.setdefault(id(module), {})
     try:
         if not str(path).endswith(".py") or os.path.getsize(path) > 2_000_000:
             return found
@@ -270,6 +276,10 @@ def by_value(value) -> tuple:
     return by_type(type(value))
 
 
+def _is_text(node) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
+
+
 class Reader:
     """Judges an expression in the package's source by what surrounds it."""
 
@@ -298,8 +308,13 @@ class Reader:
         if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
             return OBJECT, "a function" if isinstance(node, ast.Lambda) else "a generator"
         if isinstance(node, ast.BinOp):
-            sides = [self.judge(n, depth + 1) for n in (node.left, node.right)]
-            return (PLAIN, "") if (PLAIN, "") in sides else worst(sides)
+            both = node.left, node.right
+            sides = [self.judge(n, depth + 1) for n in both]
+            if any(isinstance(n, ast.JoinedStr) or _is_text(n) for n in both):
+                return PLAIN, ""
+            if [verdict[0] for verdict in sides].count(PLAIN) == 1:
+                return PLAIN, Perhaps("")  # `n * 2` may be an object if `n` is one
+            return worst(sides)
         if isinstance(node, ast.BoolOp):
             return sub(*node.values)
         if isinstance(node, ast.IfExp):
@@ -389,6 +404,9 @@ class Reader:
                 and node.name == name
             ):
                 found.append(("function", None, None))
+            elif type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
+                if name in (getattr(node, "name", None), getattr(node, "rest", None)):
+                    found.append((None, None, None))
         return found
 
     def _name(self, node, depth):
@@ -417,7 +435,10 @@ class Reader:
                 return OBJECT, Perhaps(found[1])  # which one it is here is not known
             return found
         value = vars(self.module).get(node.id, self)
-        return (UNKNOWN, "") if value is self else by_value(value)
+        judged = (UNKNOWN, "") if value is self else by_value(value)
+        if judged[0] == PLAIN and self.resolve(node) is MISSING:
+            return PLAIN, Perhaps("")  # set again elsewhere, with `global`
+        return judged
 
     def _is_self(self, arg) -> bool:
         spec = self.function.args
@@ -497,10 +518,11 @@ def _holds(value, wanted, depth: int = 0) -> bool:
     return False
 
 
-def _trace(cls, func, params, hints, param, times: int = 1):
+def _trace(cls, func, params, hints, param, times: int = 1, at: int = 0):
     """(attributes that keep this argument, what was read from it), or None if it cannot be told.
 
-    An argument like `*nodes` is passed `times` times, and what stands before it has its default.
+    An argument like `*nodes` is passed `times` times, and the one at place `at` is followed. What
+    stands before it has its default.
     """
     optional = [param.name] if param.default is not param.empty else []
     given = {}
@@ -513,8 +535,9 @@ def _trace(cls, func, params, hints, param, times: int = 1):
     if wanted is not None:
         makers.append(lambda: _Disguised(param.name, wanted))
     for make, plan in itertools.product(makers, _PLANS):
-        tracer = make()
-        value = [tracer] * times if param.kind is param.VAR_POSITIONAL else tracer
+        tracers = [make() for _ in range(times)]
+        tracer = tracers[at]
+        value = tracers if param.kind is param.VAR_POSITIONAL else tracer
         try:
             exc = _attempt(cls, func, params, hints, plan, optional, {**given, param.name: value})
         except Exception:
@@ -527,9 +550,8 @@ def _trace(cls, func, params, hints, param, times: int = 1):
 def _passed(cls, params) -> tuple:
     """Verdicts on what the package's own calls pass: by argument, and by name for **kwargs.
 
-    The last value is the most that a call passes for an argument like `*nodes`.
+    For an argument like `*nodes` it is one list of verdicts for each place.
     """
-    most = 1
     found: dict = {}
     loose: dict = {}
     signature = inspect.Signature(params)
@@ -541,14 +563,17 @@ def _passed(cls, params) -> tuple:
         for name, value in bound.items():
             kind = signature.parameters[name].kind
             if kind is inspect.Parameter.VAR_POSITIONAL:
-                most = max(most, len(value))
-                value = worst(value)
+                places = found.setdefault(name, [])
+                places += [[] for _ in range(len(value) - len(places))]
+                for place, verdict in zip(places, value):
+                    place.append(verdict)
+                continue
             elif kind is inspect.Parameter.VAR_KEYWORD:
                 for key, verdict in value.items():
                     loose.setdefault(key, []).append(verdict)
                 continue
             found.setdefault(name, []).append(value)
-    return found, loose, most
+    return found, loose
 
 
 def _argument(param, hints, func, passed, read, certain) -> tuple:
@@ -571,7 +596,8 @@ def _argument(param, hints, func, passed, read, certain) -> tuple:
         return PLAIN, ""  # a real one was tried
     calls = worst(passed) if passed else (UNKNOWN, "")
     if verdict[0] == OBJECT:
-        if certain and calls[0] == PLAIN and isinstance(verdict[1], Perhaps):
+        plain = calls[0] == PLAIN and not isinstance(calls[1], Perhaps)
+        if certain and plain and isinstance(verdict[1], Perhaps):
             return UNKNOWN, f"{verdict[1]}, but the package's own calls pass plain values"
         return verdict
     if calls[0] == OBJECT:
@@ -610,8 +636,9 @@ def carried(cls: type) -> dict:
                 if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
                     add("args", verdict)
     hints = _hints(func) if func is not None else {}
-    passed, loose, most = _passed(cls, params) if func is not None else ({}, {}, 1)
+    passed, loose = _passed(cls, params) if func is not None else ({}, {})
     calls = len(ARGS.get(id(cls), ())) if id(cls) not in OPEN else 0
+    certain = bool(calls) and id(cls) not in ELSEWHERE
     for param in params:
         if param.kind is param.VAR_KEYWORD:
             for name, verdicts in loose.items():
@@ -621,17 +648,18 @@ def carried(cls: type) -> dict:
                     keep(name, traced[0] if traced else (), worst(verdicts))
             continue
         if param.kind is param.VAR_POSITIONAL:
-            verdict = worst(passed.get(param.name, ()))
-            if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
-                traced = _trace(cls, func, params, hints, param, most)
-                for name in ["args"] if traced is None else _own(traced[0]):
-                    add(name, verdict)
+            places = passed.get(param.name, ())
+            for at, verdict in enumerate(map(worst, places)):
+                if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
+                    traced = _trace(cls, func, params, hints, param, len(places), at)
+                    for name in ["args"] if traced is None else _own(traced[0]):
+                        add(name, verdict)
             continue
         traced = _trace(cls, func, params, hints, param)
         if traced is None or not traced[0]:
             continue
         kept, read = traced
-        verdict = _argument(param, hints, func, passed.get(param.name), read, bool(calls))
+        verdict = _argument(param, hints, func, passed.get(param.name), read, certain)
         if (
             verdict[0] == OBJECT
             and calls

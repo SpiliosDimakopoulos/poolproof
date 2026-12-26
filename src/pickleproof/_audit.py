@@ -9,8 +9,10 @@ from __future__ import annotations
 import ast
 import gc
 import importlib
+import itertools
 import json
 import os
+import pathlib
 import pkgutil
 import re
 import sys
@@ -21,6 +23,7 @@ import warnings
 
 from ._carries import (
     ARGS,
+    ELSEWHERE,
     MISSING,
     OBJECT,
     OPEN,
@@ -232,6 +235,10 @@ class _Calls(ast.NodeVisitor):
         self.handlers: list = []  # (name, what the `except` clause catches)
         self.ours: dict = ours  # id -> class
         self.found: list = []  # (class, how)
+        self.direct: set = set()  # ids of nodes that name a class only to call or to catch it
+        self.named: dict = {}  # name -> ids of the classes with this name
+        for cls in ours.values():
+            self.named.setdefault(cls.__name__, set()).add(id(cls))
         self.rebound = {
             n for node in ast.walk(tree) if isinstance(node, ast.Global) for n in node.names
         }
@@ -300,6 +307,8 @@ class _Calls(ast.NodeVisitor):
             elif name in ("body", "elt", "key", "value", "generators"):
                 body += value if isinstance(value, list) else [value]
             elif name in ("decorator_list", "bases"):
+                if name == "bases":
+                    self.direct.update(map(id, value))
                 for outer in value:
                     self.visit(outer)
         self.scopes.append((isinstance(node, ast.ClassDef), self._bound(node)))
@@ -318,6 +327,7 @@ class _Calls(ast.NodeVisitor):
             return UNKNOWN, ""
 
     def visit_ExceptHandler(self, node):
+        self.direct.update(map(id, names_of(node.type)))
         caught = [self._resolve(n) for n in names_of(node.type)]
         self.handlers.append((node.name, caught))
         try:
@@ -359,7 +369,44 @@ class _Calls(ast.NodeVisitor):
                     found.append(self._resolve(node.value.func))
         return [cls for cls in found if id(cls) in self.ours]
 
+    def _seen(self, node, name: str) -> None:
+        """A class that is named in another place may be called from there."""
+        if id(node) not in self.direct and isinstance(node.ctx, ast.Load):
+            target = self._resolve(node)
+            if id(target) in self.ours:
+                ELSEWHERE.add(id(target))
+            elif target is MISSING:
+                ELSEWHERE.update(self.named.get(name, ()))
+
+    def visit_Name(self, node):
+        self._seen(node, node.id)
+
+    def visit_Attribute(self, node):
+        self._seen(node, node.attr)
+        if id(self._resolve(node.value)) in self.ours:  # `Error.code`
+            self.direct.add(id(node.value))
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        for inner in (node.target, node.value):
+            if inner is not None:
+                self.visit(inner)
+
+    def _makes_its_own(self, func) -> None:
+        """`cls(...)` or `type(self)(...)` in a method makes the class or one below it."""
+        text = ast.unparse(func)
+        if text not in ("cls", "type(self)", "self.__class__", "__class__"):
+            return
+        owner = self.module
+        for node in self.around:
+            if not isinstance(node, ast.ClassDef):
+                break
+            owner = member(owner, node.name)
+        if is_a(owner, type):
+            ELSEWHERE.update(key for key, cls in self.ours.items() if owner in cls.__mro__)
+
     def visit_Raise(self, node):
+        self.direct.add(id(node.exc))
         target = self._resolve(node.exc)
         if id(target) in self.ours:  # `raise Error` without a call
             ARGS.setdefault(id(target), []).append(([], {}))
@@ -367,6 +414,11 @@ class _Calls(ast.NodeVisitor):
 
     def visit_Call(self, node):
         target = self._resolve(node.func)
+        if id(target) in self.ours:
+            self.direct.add(id(node.func))
+        self._makes_its_own(node.func)
+        if isinstance(node.func, ast.Name) and node.func.id in ("isinstance", "issubclass"):
+            self.direct.update(id(n) for arg in node.args[1:] for n in ast.walk(arg))
         written_out = all(k.arg for k in node.keywords) and not any(
             isinstance(a, ast.Starred) for a in node.args
         )
@@ -377,6 +429,8 @@ class _Calls(ast.NodeVisitor):
             elif len(calls) < 200:
                 args = [self._judge(a) for a in node.args]
                 calls.append((args, {k.arg: self._judge(k.value) for k in node.keywords}))
+            else:
+                ELSEWHERE.add(id(target))
         if node.keywords and written_out:
             args = [_literal(a) for a in node.args]
             args += [f"{k.arg}={_literal(k.value)}" for k in node.keywords]
@@ -400,6 +454,19 @@ def _literal(node) -> str:
 def _shape(how: str) -> tuple:
     call = ast.parse("f" + how[len("called ") :], mode="eval").body
     return len(call.args), tuple(sorted(k.arg for k in call.keywords))
+
+
+def _not_loaded(failed: set):
+    """The source of the modules that failed to import, and of what lies below them."""
+    for module in failed:
+        parent, _, leaf = module.rpartition(".")
+        for folder in list(getattr(sys.modules.get(parent), "__path__", ())):
+            path = pathlib.Path(folder, leaf)
+            for file in [path.with_suffix(".py"), *itertools.islice(path.rglob("*.py"), 2000)]:
+                try:
+                    yield file.read_text("utf-8")
+                except (OSError, ValueError):
+                    continue
 
 
 def find_calls(name: str, classes: list, failed: set, limit: float = 20, most: int = 8) -> tuple:
@@ -441,6 +508,7 @@ def find_calls(name: str, classes: list, failed: set, limit: float = 20, most: i
             except TimeoutError:
                 cut_at = cut_at or module
         except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
+            ELSEWHERE.update(ours)
             continue
         except Exception:  # an object of the package that does not let itself be looked at
             cut_at = cut_at or module
@@ -448,6 +516,11 @@ def find_calls(name: str, classes: list, failed: set, limit: float = 20, most: i
         for cls, how in calls.found:
             if id(cls) in ours and len(found.setdefault(id(cls), {})) < 200:
                 found[id(cls)][how] = None
+    if cut_at:
+        ELSEWHERE.update(ours)
+    for source in _not_loaded(failed):
+        said = set(re.findall(r"\w+", source)) if mention.search(source) else ()
+        ELSEWHERE.update(key for key, cls in ours.items() if cls.__name__ in said)
     for key, ways in found.items():
         first: dict = {}
         for how in ways:

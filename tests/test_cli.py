@@ -255,7 +255,7 @@ def test_what_an_exception_carries(capsys):
 
 def test_names_of_other_modules_and_what_the_calls_pass():
     result = _run.audit("namespkg")
-    assert result["error"] is None and not result["failed_imports"]
+    assert result["error"] is None and list(result["failed_imports"]) == ["namespkg.failing"]
     rows = {row["cls"].rpartition(".")[2]: row for row in result["classes"]}
     assert {name: row["carries"] for name, row in rows.items() if row["carries"]} == {
         "Unloaded": {"keys": "of type Unheard"},
@@ -267,8 +267,17 @@ def test_names_of_other_modules_and_what_the_calls_pass():
         "Second": {"node": "of type Node"},
         "InArgs": {"args": "of type Node"},
         "SaysName": {"args (name)": "a function"},
+        "Doubled": {"reason": "of type Node"},
+        "Another": {"reason": "of type Node"},
+        "ByClassMethod": {"reason": "of type Node"},
+        "ByOtherName": {"reason": "of type Node"},
+        "InTable": {"reason": "of type Node"},
+        "InFailed": {"reason": "of type Node"},
+        "Often": {"reason": "of type Node"},
+        "Placed": {"node": "of type Node"},
     }
-    assert "the package's own calls pass plain values" in str(rows["AlwaysText"]["unsure"])
+    for name in ("AlwaysText", "StillText", "Below"):
+        assert "the package's own calls pass plain values" in str(rows[name]["unsure"])
 
 
 class Response:  # as that of requests: it pickles, and has no text for a reason yet
