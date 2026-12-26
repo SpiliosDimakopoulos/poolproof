@@ -12,8 +12,10 @@ import builtins
 import collections.abc as abc
 import dataclasses
 import datetime
+import dis
 import enum
 import inspect
+import io
 import itertools
 import os
 import pathlib
@@ -43,6 +45,8 @@ _BY_VALUE += (datetime.tzinfo, re.Pattern)
 _CONTAINERS = (dict, list, tuple, set, frozenset, abc.Mapping, abc.Collection)
 _ABSTRACT = (abc.Iterable, abc.Collection, abc.Sequence, abc.Container, abc.Sized, abc.Hashable)
 _ABSTRACT += (os.PathLike,)
+_OPEN_FILES = (io.FileIO, io.TextIOWrapper, io.BufferedReader, io.BufferedWriter)
+_OPEN_FILES += (io.BufferedRandom, io.BufferedRWPair)
 # Reading one of these from a value does not show that it is an object of its own.
 _COMMON = set(dir(object)).union(
     *map(dir, (str, bytes, int, float, dict, list, tuple, set, type, len, OSError, pathlib.Path)),
@@ -157,8 +161,9 @@ def _for_typing(module) -> dict:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for name, value in imported(module, node).items():
                 if value is not MISSING and value is not None:
-                    (told if checker else found)[name] = value
-                elif trying:
+                    if not _makes(value):
+                        (told if checker else found)[name] = value
+                elif trying and _not_there(node):
                     tried.add(name)
                 if checker:
                     typed.add(name)
@@ -176,6 +181,21 @@ def _for_typing(module) -> dict:
     found.update(told)
     _GONE[id(module)] = tried - typed
     return found
+
+
+def _makes(value) -> bool:
+    """Whether an annotation names a function, as `Lock` of threading is before Python 3.13."""
+    kinds = (types.FunctionType, types.BuiltinFunctionType, types.MethodType)
+    return is_a(value, kinds) and not hasattr(value, "__supertype__")
+
+
+def _not_there(node) -> bool:
+    """Whether nothing of the package that is imported is loaded, so that it is not installed."""
+    if isinstance(node, ast.ImportFrom):
+        tops = {(node.module or "").partition(".")[0]} if not node.level else {"sys"}
+    else:
+        tops = {alias.name.partition(".")[0] for alias in node.names}
+    return not tops & {"_typeshed", *sys.modules}  # that one is only for the type checker
 
 
 def _names_types(value) -> bool:
@@ -253,8 +273,26 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
         if klass is not object and {"__reduce__", "__reduce_ex__", "__getstate__"} & set(
             vars(klass)
         ):
-            return PLAIN, ""  # its author has thought of pickle
+            if not _refuses(klass):
+                return PLAIN, ""  # its author has thought of pickle
+            break
     return OBJECT, name
+
+
+def _refuses(cls: type) -> bool:
+    """Whether what a class does when it is pickled is to raise, as a socket or an open file."""
+    if any(cls is kind for kind in _OPEN_FILES):
+        return True
+    ways = ("__reduce_ex__", "__reduce__", "__getstate__")
+    way = next(vars(cls)[name] for name in ways if name in vars(cls))
+    if not is_a(way, types.FunctionType) or "NotImplementedError" in way.__code__.co_names:
+        return False  # the last is for the classes below it to write
+    for step in dis.get_instructions(way):
+        if step.opname == "RAISE_VARARGS":
+            return True
+        if "JUMP" in step.opname or step.opname.startswith(("RETURN", "YIELD", "FOR_", "SETUP")):
+            return False
+    return False
 
 
 def _fields(cls: type):
@@ -306,7 +344,7 @@ def _by_word(word: str, names: dict, depth: int) -> tuple:
     value = names.get(first, vars(builtins).get(first, MISSING))
     for part in rest:
         value = member(value, part)
-    if value is not MISSING:
+    if value is not MISSING and not _makes(value):
         return by_type(value, depth + 1)
     name = word.rpartition(".")[2]
     if name.endswith(("Error", "Exception", "Warning")):

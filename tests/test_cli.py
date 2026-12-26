@@ -281,6 +281,13 @@ def test_names_of_other_modules_and_places_of_arguments():
         "OneOfTwo": {"node": "of type Node"},
         "NeverThere": {"node": "of type Absent"},
         "StandIn": {"node": "of type Node"},
+        "MadeByFunction": {
+            "lock": "of type Lock",
+            "other": "of type Lock",
+            "then": "of type callable",
+        },
+        "Refuses": {"link": "of type socket", "file": "of type TextIOWrapper"},
+        "NotLoaded": {"record": "of type Record"},
         "Stopgaps": {
             "tried": "of type Node",
             "either": "of type Either",

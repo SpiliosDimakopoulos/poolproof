@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Any, Callable, Union, cast
 from . import types
 
 if TYPE_CHECKING:
+    from _thread import allocate_lock as Lock  # a function, as Lock is before Python 3.13
+    from io import TextIOWrapper
+    from socket import socket
+
     from . import types as kinds
     from .types import Absent, Given, Key, Nodes, Value
     from .types import Absent as Faster
@@ -34,6 +38,10 @@ try:
     from no_such_package import Array
 except ImportError:
     Array = None
+try:
+    from logging import NoSuchRecord as Record
+except ImportError:
+    Record = None
 
 
 class NewName(Exception):  # a new name for text, imported only for the type checker
@@ -253,6 +261,24 @@ class NotInstalled(Exception):  # nobody can pass one
     def __init__(self, array: Array = None, other: Array | None = None):
         super().__init__("x")
         self.array, self.other = array, other
+
+
+class MadeByFunction(Exception):
+    def __init__(self, lock: Lock, other: Lock | None = None, then: callable | None = None):
+        super().__init__("x")
+        self.lock, self.other, self.then = lock, other, then
+
+
+class Refuses(Exception):  # both have a method for pickle, and it raises
+    def __init__(self, link: socket | None, file: TextIOWrapper | None = None):
+        super().__init__("x")
+        self.link, self.file = link, file
+
+
+class NotLoaded(Exception):  # the package is there, only the name is not
+    def __init__(self, record: Record | None = None):
+        super().__init__("x")
+        self.record = record
 
 
 def two_places(node: types.Node):

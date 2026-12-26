@@ -31,6 +31,7 @@
 - "Depends on what it carries" knows names that a module imports only for the type checker, so a new name
   for `str` is no object. Arguments like `*nodes` are named by the attribute that keeps them.
   A function or generator that the package passes as `name: str` is named too.
+  A class whose method for pickle does nothing but raise, such as a socket or an open file, is an object.
 - A value whose class is made anew by a function, such as a lazy text of Django, is no longer a change.
 - `--write-baseline` writes the same bytes on Windows.
 - Dict keys that compare by identity are no longer reported as a change.
