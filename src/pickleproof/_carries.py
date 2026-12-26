@@ -8,15 +8,22 @@ argument, and what the package's own code passes to it or sets on it.
 from __future__ import annotations
 
 import ast
+import builtins
 import collections.abc as abc
+import copyreg
 import dataclasses
 import datetime
+import dis
 import enum
 import inspect
+import io
+import itertools
 import os
 import pathlib
 import re
+import struct
 import sys
+import tokenize
 import types
 import typing
 
@@ -24,6 +31,12 @@ from ._build import _PLANS, StandIn, _attempt, _constructor, _guess, _hints
 from ._check import state
 
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
+MISSING = object()  # a name that stands for nothing known
+_TYPING: dict = {}  # id of a module -> what `_for_typing` found
+_GONE: dict = {}  # id of a module -> names of a failed import, for which it has a None
+_NAMES: dict = {}  # id of a module -> what its annotations can name
+_FIELDS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_fields` found)
+_INSIDE: dict = {}  # (id of a class that only holds data, depth) -> the verdict on its fields
 ARGS: dict = {}  # id of a class -> calls: (positional, by keyword), each (verdict, why)
 OPEN: set = set()  # ids of classes that are also called with *args or **kwargs
 SET: dict = {}  # id of a class -> {attribute: (verdict, why)}, set on it from outside
@@ -34,6 +47,14 @@ _BY_VALUE += (datetime.tzinfo, re.Pattern)
 _CONTAINERS = (dict, list, tuple, set, frozenset, abc.Mapping, abc.Collection)
 _ABSTRACT = (abc.Iterable, abc.Collection, abc.Sequence, abc.Container, abc.Sized, abc.Hashable)
 _ABSTRACT += (os.PathLike,)
+_WAYS = {
+    "__reduce_ex__",
+    "__reduce__",
+    "__getstate__",
+}  # sorted backwards, pickle asks in this order
+_LIBRARY = ("collections", "collections.abc", "typing")
+_OPEN_FILES = (io.FileIO, io.TextIOWrapper, io.BufferedReader, io.BufferedWriter)
+_OPEN_FILES += (io.BufferedRandom, io.BufferedRWPair)
 # Reading one of these from a value does not show that it is an object of its own.
 _COMMON = set(dir(object)).union(
     *map(dir, (str, bytes, int, float, dict, list, tuple, set, type, len, OSError, pathlib.Path)),
@@ -54,6 +75,8 @@ _PLAIN_WORDS = set(
     " Mapping Literal Type type list dict tuple set frozenset FrozenSet typing t Path PurePath"
     " datetime date timedelta PathLike UUID Decimal MutableMapping Collection LiteralString Text".split()
 )
+# Seen in a call, these count more than an annotation that says the argument is plain.
+_NEVER_PLAIN = ("a function", "a local function", "a generator", "a traceback or frame")
 
 
 class AnException(str):
@@ -69,9 +92,18 @@ class AnException(str):
         return self
 
 
+class Perhaps(str):
+    """The reason of "object" for a value that may also be plain."""
+
+
 def is_a(value, kinds) -> bool:
     """`isinstance` without asking the value for `__class__`, which runs code of a lazy object."""
     return issubclass(type(value), kinds)
+
+
+def _key(name_or_class):
+    """Stands for it in a comparison: a class may refuse to be compared or to be a key."""
+    return name_or_class if is_a(name_or_class, str) else id(name_or_class)
 
 
 def worst(verdicts):
@@ -80,7 +112,8 @@ def worst(verdicts):
     if all(verdict[0] != OBJECT for verdict in seen):
         held = [v[1] for v in seen if v[0] == UNKNOWN and isinstance(v[1], AnException)]
         if held:
-            return UNKNOWN, AnException(dict.fromkeys(c for h in held for c in h.classes), held[0])
+            classes = {_key(c): c for h in held for c in h.classes}
+            return UNKNOWN, AnException(classes.values(), held[0])
     for wanted in (OBJECT, UNKNOWN):
         for verdict in seen:
             if verdict[0] == wanted:
@@ -88,25 +121,176 @@ def worst(verdicts):
     return seen[0] if seen else (UNKNOWN, "")
 
 
-def by_type(tp, depth: int = 0) -> tuple:
-    """The verdict for a value of this type."""
+def member(owner, name: str):
+    """What `owner.name` is, without running code of the package."""
+    if is_a(owner, types.ModuleType):
+        return vars(owner).get(name, MISSING)
+    if is_a(owner, type):
+        return next((vars(k)[name] for k in owner.__mro__ if name in vars(k)), MISSING)
+    return MISSING
+
+
+def imported(module, node) -> dict:
+    """What an import statement of this module binds, as far as it is loaded."""
+    found = {}
+    for alias in node.names:
+        if isinstance(node, ast.ImportFrom):
+            package = getattr(module, "__package__", None) or ""
+            base = package.rsplit(".", node.level - 1)[0] if node.level else ""
+            full = ".".join(filter(None, (base, node.module)))
+            value = member(sys.modules.get(full), alias.name)
+            if value is MISSING:
+                value = sys.modules.get(f"{full}.{alias.name}", MISSING)
+            found[alias.asname or alias.name] = value
+        else:
+            name = alias.name if alias.asname else alias.name.partition(".")[0]
+            found[alias.asname or name] = sys.modules.get(name, MISSING)
+    return found
+
+
+def _for_typing(module) -> dict:
+    """The names that the module imports under an `if` or a `try`, as far as they are loaded."""
+    path = vars(module).get("__file__")
+    if id(module) in _TYPING:
+        return _TYPING[id(module)]
+    found: dict = _TYPING.setdefault(id(module), {})
+    try:
+        if not str(path).endswith(".py") or os.path.getsize(path) > 2_000_000:
+            return found
+        with tokenize.open(path) as file:
+            body = ast.parse(file.read()).body
+    except (OSError, ValueError, SyntaxError, RecursionError, MemoryError):
+        return found
+    todo = [(node, False, False) for node in body]
+    told: dict = {}  # what the type checker is told, which goes before the other imports
+    tried, typed = set(), set()  # imported in a `try` and not there, bound for the type checker
+    while todo:
+        node, checker, trying = todo.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for name, value in imported(module, node).items():
+                if value is not MISSING and value is not None:
+                    if not _makes(value):
+                        (told if checker else found)[name] = value
+                elif trying and _not_there(node):
+                    tried.add(name)
+                if checker:
+                    typed.add(name)
+        elif isinstance(node, (ast.If, ast.Try, ast.ExceptHandler)):
+            if isinstance(node, ast.If):
+                words = {getattr(n, "attr", getattr(n, "id", "")) for n in ast.walk(node.test)}
+                checker = checker or "TYPE_CHECKING" in words
+            trying = trying or isinstance(node, ast.Try)
+            todo += [(inner, checker, trying) for inner in ast.iter_child_nodes(node)]
+        elif checker and isinstance(node, ast.ClassDef):
+            typed.add(node.name)
+        elif checker and isinstance(node, (ast.Assign, ast.AnnAssign)):
+            if not (isinstance(node.value, ast.Constant) and node.value.value is None):
+                typed.update(n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+    found.update(told)
+    _GONE[id(module)] = tried - typed
+    return found
+
+
+def _makes(value) -> bool:
+    """Whether an annotation names a function, as `Lock` of threading is before Python 3.13."""
+    kinds = (types.FunctionType, types.BuiltinFunctionType, types.MethodType)
+    return is_a(value, kinds) and not hasattr(value, "__supertype__")
+
+
+def _makes_inside(tp, depth: int = 0, seen=None) -> bool:
+    """Whether a type names a function or a class that holds more than it shows, also as a field."""
+    base = typing.get_origin(tp) or tp
+    if _makes(tp) or _holds_more(base):
+        return True
+    seen = set() if seen is None else seen
+    parts = typing.get_args(tp) if depth < 8 and typing.get_origin(tp) is not typing.Literal else ()
+    if hasattr(tp, "__metadata__"):
+        parts = parts[:1]  # the rest of Annotated is not about the type
+    if depth < 8 and is_a(base, type) and id(base) not in seen:
+        seen.add(id(base))  # a class can have itself as a field
+        home = sys.modules.get(base.__module__) if is_a(base.__module__, str) else None
+        parts = (*parts, *(_meant(field, home) for field in _fields_of(base) or ()))
+    return any(_makes_inside(part, depth + 1, seen) for part in parts)
+
+
+def _meant(tp, module):
+    """What a field names, if it is still text."""
+    if is_a(tp, str):
+        try:
+            return eval(tp, _names(module))
+        except Exception:
+            pass
+    return tp
+
+
+def _holds_more(cls) -> bool:
+    """Whether a class only has the methods of a container, as the Request of starlette, which is a
+    mapping and keeps much more than its keys."""
+    if not is_a(cls, type) or not issubclass(cls, _CONTAINERS) or issubclass(cls, _BY_VALUE):
+        return False
+    if issubclass(cls, (dict, list, tuple, set, frozenset)) or cls.__module__ in _LIBRARY:
+        return False
+    return not any(_WAYS & set(vars(k)) for k in cls.__mro__ if k is not object)
+
+
+def _not_there(node) -> bool:
+    """Whether nothing of the package that is imported is loaded, so that it is not installed."""
+    if isinstance(node, ast.ImportFrom):
+        tops = {(node.module or "").partition(".")[0]} if not node.level else {"sys"}
+    else:
+        tops = {alias.name.partition(".")[0] for alias in node.names}
+    return not tops & {"_typeshed", *sys.modules}  # that one is only for the type checker
+
+
+def _names_types(value) -> bool:
+    """Whether it is a class or made by `typing`, not any object of the program."""
+    return is_a(value, (type, str)) or type(value).__module__ in ("types", "typing")
+
+
+def _names(module) -> dict:
+    """What the annotations of a module can name."""
+    if not is_a(module, types.ModuleType):
+        return {}
+    if id(module) not in _NAMES:
+        told = _for_typing(module)
+        gone = _GONE.get(id(module), ())
+        # What the program works with comes first. `Node = None` is a stopgap that says nothing
+        # about the type, unless the import it stands for failed: then nobody can pass a Node.
+        # `Node = "Node"` says nothing either, nor does a stand-in or a module named like the class.
+        real = {
+            k: v
+            for k, v in vars(module).items()
+            if (v is not None or k in gone)
+            and not (type(v) is str and v == k)
+            and (not is_a(told.get(k), type) or _names_types(v))
+        }
+        _NAMES[id(module)] = {**told, **real}
+    return _NAMES[id(module)]
+
+
+def by_type(tp, depth: int = 0, module=None) -> tuple:
+    """The verdict for a value of this type. The module is where names in quotes belong."""
     if tp is None or tp is typing.Any or tp is object or isinstance(tp, typing.TypeVar):
         return (PLAIN, "") if tp is None else (UNKNOWN, "")
-    if depth > 5:
+    if depth > 8:
         return UNKNOWN, ""
     if hasattr(tp, "__supertype__"):  # NewType
-        return by_type(tp.__supertype__, depth + 1)
+        return by_type(tp.__supertype__, depth + 1, module)
     if isinstance(tp, str):
-        return by_text(tp)
+        return by_text(tp, module, depth)
     if isinstance(tp, typing.ForwardRef):
-        return by_text(tp.__forward_arg__)
+        return by_text(tp.__forward_arg__, module, depth)
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin is typing.Literal:
         return PLAIN, ""
     if origin is typing.Annotated:
-        return by_type(args[0], depth + 1)
+        return by_type(args[0], depth + 1, module)
     if origin is typing.Union or getattr(origin, "__name__", "") == "UnionType":
-        return worst(by_type(arg, depth + 1) for arg in args)
+        parts = [by_type(arg, depth + 1, module) for arg in args]
+        found = worst(parts)
+        if found[0] == OBJECT and any(verdict[0] == PLAIN for verdict in parts):
+            return OBJECT, Perhaps(found[1])
+        return found
     base = origin or tp
     if not isinstance(base, type):
         return UNKNOWN, ""
@@ -117,18 +301,70 @@ def by_type(tp, depth: int = 0) -> tuple:
     if issubclass(base, BaseException):
         return UNKNOWN, AnException([base])
     name = f"of type {base.__qualname__}"
-    fields = _fields(base)
+    fields = _fields_of(base)
     if fields is not None:
-        inner = worst([(PLAIN, ""), *(by_type(f, depth + 1) for f in fields)])
+        home = sys.modules.get(base.__module__)
+        if (id(base), depth) not in _INSIDE:
+            inner = worst([(PLAIN, ""), *(by_type(f, depth + 1, home) for f in fields)])
+            _INSIDE[id(base), depth] = inner
+        inner = _INSIDE[id(base), depth]
         return (OBJECT, name) if inner[0] == OBJECT else inner
-    if issubclass(base, _CONTAINERS) or base in _ABSTRACT:
-        return worst([(PLAIN, ""), *(by_type(a, depth + 1) for a in args if a is not ...)])
+    holds = issubclass(base, _CONTAINERS) and not _sealed(base)
+    if holds or any(base is a for a in _ABSTRACT):
+        return worst([(PLAIN, ""), *(by_type(a, depth + 1, module) for a in args if a is not ...)])
     for klass in base.__mro__:
-        if klass is not object and {"__reduce__", "__reduce_ex__", "__getstate__"} & set(
-            vars(klass)
-        ):
-            return PLAIN, ""  # its author has thought of pickle
+        if klass is not object and _WAYS & set(vars(klass)):
+            if not _refuses(klass):
+                return PLAIN, ""  # its author has thought of pickle
+            break
     return OBJECT, name
+
+
+def _sealed(cls: type) -> bool:
+    """Whether pickle cannot send it although it may have the methods of a container: its way for
+    pickle raises, or it has none and is written in C, as an element of lxml."""
+    way = next((k for k in cls.__mro__ if k is not object and _WAYS & set(vars(k))), None)
+    if way or issubclass(cls, (dict, list, tuple, set, frozenset)):
+        return way is not None and _refuses(way)
+    # What pickle asks too: is there room for more than __dict__, __weakref__ and the slots?
+    places = (cls.__dictoffset__ > 0) + (cls.__weakrefoffset__ > 0)
+    places += len(copyreg._slotnames(cls) or ())
+    room = object.__basicsize__ + places * struct.calcsize("P")
+    return cls.__itemsize__ != 0 or cls.__basicsize__ > room
+
+
+def _refuses(cls: type) -> bool:
+    """Whether what a class does when it is pickled is to raise, as a socket or an open file."""
+    if any(cls is kind for kind in _OPEN_FILES):
+        return True
+    way = next(vars(cls)[name] for name in sorted(_WAYS, reverse=True) if name in vars(cls))
+    homes = [str(getattr(k, "__module__", "")) for k in cls.__mro__]
+    if getattr(way, "__name__", "") == "__reduce_cython__":
+        # Cython gives every class this method. It works when this function stands beside it.
+        module = sys.modules.get(homes[0])
+        return module is not None and f"__pyx_unpickle_{cls.__name__}" not in vars(module)
+    if homes[0].partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
+        return True  # the headers of aiohttp, in C
+    if not is_a(way, types.FunctionType):
+        return False
+    if any(re.fullmatch(r"multiprocess(ing)?\.(pool|queues|synchronize)", h) for h in homes):
+        return True  # what multiprocessing sends only while it starts a process
+    if "assert_spawning" in way.__code__.co_names:
+        return True  # the same: Value and Array, and the copies of billiard
+    if "NotImplementedError" in way.__code__.co_names:
+        return False  # the last is for the classes below it to write
+    for step in dis.get_instructions(way):
+        if step.opname == "RAISE_VARARGS":
+            return True
+        if "JUMP" in step.opname or step.opname.startswith(("RETURN", "YIELD", "FOR_", "SETUP")):
+            return False
+    return False
+
+
+def _fields_of(cls: type):
+    if id(cls) not in _FIELDS:  # not every class can be a key
+        _FIELDS[id(cls)] = cls, _fields(cls)
+    return _FIELDS[id(cls)][1]
 
 
 def _fields(cls: type):
@@ -153,26 +389,45 @@ def _fields(cls: type):
     return [hints.get(name, typing.Any) for name in names]
 
 
-def by_text(text: str, module=None) -> tuple:
+def by_text(text: str, module=None, depth: int = 0) -> tuple:
     """The verdict for an annotation as it is written, which may name what is not imported."""
-    if module is not None:
-        try:
-            return by_type(eval(text, dict(vars(module))) if text != "None" else None)
-        except Exception:
-            pass
+    names = _names(module)
     bare = re.sub(r"Literal\[[^]]*\]|(['\"])(.*?)\1", r" \2 ", text)
     words = set(re.findall(r"[A-Za-z_][\w.]*", bare))
-    words = {w.rpartition(".")[2] for w in words}
-    if words <= _PLAIN_WORDS:
+    if names:
+        try:
+            meant = eval(text, names) if text != "None" else None
+            here, firsts = vars(module), {w.partition(".")[0] for w in words}
+            told = any(w in names and names[w] is not here.get(w) for w in firsts)
+            if told and _makes_inside(meant):
+                raise TypeError("a function is no type")  # its name says more
+            # Only a name for another text counts as a step, as it may lead back to itself.
+            return by_type(meant, depth + isinstance(meant, str), module)
+        except Exception:
+            pass
+    last = {w.rpartition(".")[2] for w in words}
+    if last <= _PLAIN_WORDS:
         return PLAIN, ""
-    if words & {"Any", "object"} or not words:
+    if last & {"Any", "object"} or not last:
         return UNKNOWN, ""
-    named = sorted(words - _PLAIN_WORDS)
-    if all(w.endswith(("Error", "Exception", "Warning")) for w in named):
-        return UNKNOWN, AnException(named)
-    if all(len(w) < 3 or w.isupper() for w in named):
+    named = [w for w in sorted(words) if w.rpartition(".")[2] not in _PLAIN_WORDS]
+    return worst(_by_word(word, names, depth) for word in named)
+
+
+def _by_word(word: str, names: dict, depth: int) -> tuple:
+    """The verdict for one name of an annotation that cannot be evaluated as a whole."""
+    first, *rest = word.split(".")
+    value = names.get(first, vars(builtins).get(first, MISSING))
+    for part in rest:
+        value = member(value, part)
+    if value is not MISSING and not _makes_inside(value):
+        return by_type(value, depth + 1)
+    name = word.rpartition(".")[2]
+    if name.endswith(("Error", "Exception", "Warning")):
+        return UNKNOWN, AnException([name])
+    if len(name) < 3 or name.isupper():
         return UNKNOWN, ""
-    return OBJECT, f"of type {named[0]}"
+    return OBJECT, f"of type {name}"
 
 
 def by_value(value) -> tuple:
@@ -249,12 +504,17 @@ class Reader:
         if ast.unparse(func) in ("sys.exc_info", "inspect.currentframe", "sys._getframe"):
             return OBJECT, "a traceback or frame"
         target = self.resolve(func)
+        if target is typing.cast and len(node.args) == 2:
+            wanted, value = node.args
+            quoted = isinstance(wanted, ast.Constant) and isinstance(wanted.value, str)
+            found = by_text(wanted.value if quoted else ast.unparse(wanted), self.module)
+            return self.judge(value, depth + 1) if found[0] == UNKNOWN else found
         if is_a(target, type):
             return by_type(target)
         if is_a(target, types.FunctionType) and not inspect.iscoroutinefunction(target):
             wanted = target.__annotations__.get("return", typing.Any)
             home = sys.modules.get(target.__module__)
-            return by_text(wanted, home) if isinstance(wanted, str) else by_type(wanted)
+            return by_type(wanted, module=home)
         return UNKNOWN, ""
 
     def _local(self, name: str) -> list:
@@ -297,6 +557,9 @@ class Reader:
                 and node.name == name
             ):
                 found.append(("function", None, None))
+            elif type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
+                if name in (getattr(node, "name", None), getattr(node, "rest", None)):
+                    found.append((None, None, None))
         return found
 
     def _name(self, node, depth):
@@ -320,7 +583,10 @@ class Reader:
             else:
                 verdicts.append((UNKNOWN, ""))
         if bound:
-            return worst(verdicts)
+            found = worst(verdicts)
+            if any(verdict[0] != found[0] == OBJECT for verdict in verdicts):
+                return OBJECT, Perhaps(found[1])  # which one it is here is not known
+            return found
         value = vars(self.module).get(node.id, self)
         return (UNKNOWN, "") if value is self else by_value(value)
 
@@ -370,6 +636,28 @@ class _Tracer(StandIn):
         return super().__getattr__(name)
 
 
+class _Disguised(_Tracer):
+    """A tracer that passes `isinstance` for the class that the annotation asks for."""
+
+    __class__ = property(lambda self: self.__dict__["_as"])
+
+    def __init__(self, name, cls):
+        super().__init__(name)
+        self.__dict__["_as"] = cls
+
+
+def _wanted(hint):
+    """The class of an object that the annotation allows, or None."""
+    if typing.get_origin(hint) is typing.Annotated:
+        hint = typing.get_args(hint)[0]
+    origin = typing.get_origin(hint)
+    union = origin is typing.Union or getattr(origin, "__name__", "") == "UnionType"
+    for tp in typing.get_args(hint) if union else (hint,):
+        if isinstance(tp, type) and by_type(tp)[0] == OBJECT:
+            return tp
+    return None
+
+
 def _holds(value, wanted, depth: int = 0) -> bool:
     if value is wanted:
         return True
@@ -380,13 +668,26 @@ def _holds(value, wanted, depth: int = 0) -> bool:
     return False
 
 
-def _trace(cls, func, params, hints, param):
-    """(attributes that keep this argument, what was read from it), or None if it cannot be told."""
+def _trace(cls, func, params, hints, param, times: int = 1, at: int = 0):
+    """(attributes that keep this argument, what was read from it), or None if it cannot be told.
+
+    An argument like `*nodes` is passed `times` times, and the one at place `at` is followed. What
+    stands before it is passed too.
+    """
     optional = [param.name] if param.default is not param.empty else []
-    for plan in _PLANS:
-        tracer = _Tracer(param.name)
+    if param.kind is param.VAR_POSITIONAL:
+        before = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        optional = [p.name for p in before if p.default is not p.empty]
+    wanted = _wanted(hints.get(param.name))
+    makers = [lambda: _Tracer(param.name)]
+    if wanted is not None:
+        makers.append(lambda: _Disguised(param.name, wanted))
+    for make, plan in itertools.product(makers, _PLANS):
+        tracers = [make() for _ in range(times)]
+        tracer = tracers[at]
+        value = tracers if param.kind is param.VAR_POSITIONAL else tracer
         try:
-            exc = _attempt(cls, func, params, hints, plan, optional, {param.name: tracer})
+            exc = _attempt(cls, func, params, hints, plan, optional, {param.name: value})
         except Exception:
             continue
         kept = [name for name, value in state(exc).items() if _holds(value, tracer)]
@@ -395,7 +696,11 @@ def _trace(cls, func, params, hints, param):
 
 
 def _passed(cls, params) -> tuple:
-    """Verdicts on what the package's own calls pass: by argument, and by name for **kwargs."""
+    """Verdicts on what the package's own calls pass: by argument, and by name for **kwargs.
+
+    For an argument like `*nodes` it is {(number of nodes, place): verdicts}, as a
+    class may keep the last one, or one only if there are two.
+    """
     found: dict = {}
     loose: dict = {}
     signature = inspect.Signature(params)
@@ -407,7 +712,10 @@ def _passed(cls, params) -> tuple:
         for name, value in bound.items():
             kind = signature.parameters[name].kind
             if kind is inspect.Parameter.VAR_POSITIONAL:
-                value = worst(value)
+                places = found.setdefault(name, {})
+                for at, verdict in enumerate(value):
+                    places.setdefault((len(value), at), []).append(verdict)
+                continue
             elif kind is inspect.Parameter.VAR_KEYWORD:
                 for key, verdict in value.items():
                     loose.setdefault(key, []).append(verdict)
@@ -418,15 +726,15 @@ def _passed(cls, params) -> tuple:
 
 def _argument(param, hints, func, passed, read) -> tuple:
     """The verdict on one argument that the exception keeps."""
-    written = param.annotation
+    written, home = param.annotation, sys.modules.get(func.__module__)
     verdict = UNKNOWN, ""
     if param.name in hints:
-        verdict = by_type(hints[param.name])
+        verdict = by_type(hints[param.name], module=home)
     elif isinstance(written, str):
-        verdict = by_text(written, sys.modules.get(func.__module__))
+        verdict = by_text(written, home)
     if verdict[0] == PLAIN:
-        # `msg: str`, but the package raises it with another exception: the call is what happens.
-        given = [v for v in passed or () if isinstance(v[1], AnException)]
+        # `msg: str`, but the package passes an exception or a function: the call is what happens.
+        given = [v for v in passed or () if isinstance(v[1], AnException) or _never_plain(v)]
         return worst(given) if given else verdict
     try:
         made = _guess(param, hints, "plain", ())
@@ -434,9 +742,9 @@ def _argument(param, hints, func, passed, read) -> tuple:
         made = None
     if type(made).__module__.partition(".")[0] in ("httpx", "requests"):
         return PLAIN, ""  # a real one was tried
+    calls = worst(passed) if passed else (UNKNOWN, "")
     if verdict[0] == OBJECT:
         return verdict
-    calls = worst(passed) if passed else (UNKNOWN, "")
     if calls[0] == OBJECT:
         return calls
     if read:
@@ -448,6 +756,10 @@ def _argument(param, hints, func, passed, read) -> tuple:
     return worst([calls, verdict]) if calls[1] else verdict
 
 
+def _never_plain(verdict) -> bool:
+    return verdict[1] in _NEVER_PLAIN and not isinstance(verdict[1], Perhaps)
+
+
 def carried(cls: type) -> dict:
     """{attribute: (verdict, why)} of what the class keeps and that is not plain."""
     found: dict = {}
@@ -457,10 +769,8 @@ def carried(cls: type) -> dict:
             found[name] = worst([verdict, found.get(name)])
 
     def keep(argument, kept, verdict):
-        if kept:
-            own = [name for name in kept if name != "args"]
-            for name in own or [f"args ({argument})"]:
-                add(name, verdict)
+        for name in _own(kept):
+            add(f"args ({argument})" if name == "args" else name, verdict)
 
     func, params = _constructor(cls)
     if params is None:
@@ -482,9 +792,19 @@ def carried(cls: type) -> dict:
                     keep(name, traced[0] if traced else (), worst(verdicts))
             continue
         if param.kind is param.VAR_POSITIONAL:
-            verdict = worst(passed.get(param.name, ()))
-            if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
-                add("args", verdict)
+            # Not found is not gone: it may be deep inside, or need other values.
+            named, lost = [], []
+            for (times, at), verdicts in passed.get(param.name, {}).items():
+                verdict = worst(verdicts)
+                if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
+                    traced = _trace(cls, func, params, hints, param, times, at)
+                    names = _own(traced[0]) if traced else []
+                    for name in names:
+                        add(name, verdict)
+                    same = [_key(c) for c in getattr(verdict[1], "classes", ())]
+                    (named if names else lost).append((verdict, same))
+            for verdict in [v for v in lost if v not in named]:
+                add("args", verdict[0])
             continue
         traced = _trace(cls, func, params, hints, param)
         if traced is None or not traced[0]:
@@ -503,6 +823,11 @@ def carried(cls: type) -> dict:
         for name, verdict in SET.get(id(klass), {}).items():
             add(name, verdict)
     return found
+
+
+def _own(kept) -> list:
+    """The attributes to name: `args` only if the value is nowhere else."""
+    return [name for name in kept if name != "args"] or list(kept)
 
 
 def names_of(node) -> list:

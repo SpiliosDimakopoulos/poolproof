@@ -21,6 +21,7 @@ import warnings
 
 from ._carries import (
     ARGS,
+    MISSING,
     OBJECT,
     OPEN,
     PLAIN,
@@ -29,7 +30,9 @@ from ._carries import (
     AnException,
     Reader,
     carried,
+    imported,
     is_a,
+    member,
     names_of,
     worst,
 )
@@ -212,7 +215,6 @@ _SCOPES = (
     ast.DictComp,
     ast.GeneratorExp,
 )
-_UNKNOWN = object()
 DEPENDS = "depends"  # fine with made-up arguments, but it keeps an object that may not pickle
 
 
@@ -235,29 +237,13 @@ class _Calls(ast.NodeVisitor):
         }
         self._bound(tree, self.rebound)
 
-    def _imported(self, node) -> dict:
-        found = {}
-        for alias in node.names:
-            if isinstance(node, ast.ImportFrom):
-                package = getattr(self.module, "__package__", None) or ""
-                base = package.rsplit(".", node.level - 1)[0] if node.level else ""
-                full = ".".join(filter(None, (base, node.module)))
-                value = _member(sys.modules.get(full), alias.name)
-                if value is _UNKNOWN:
-                    value = sys.modules.get(f"{full}.{alias.name}", _UNKNOWN)
-                found[alias.asname or alias.name] = value
-            else:
-                name = alias.name if alias.asname else alias.name.partition(".")[0]
-                found[alias.asname or name] = sys.modules.get(name, _UNKNOWN)
-        return found
-
     def _bound(self, scope, twice: set | None = None) -> dict:
         names: dict = {}
         free = set()
 
-        def bind(name, value=_UNKNOWN):
+        def bind(name, value=MISSING):
             if name in names:
-                value = _UNKNOWN
+                value = MISSING
                 if twice is not None:
                     twice.add(name)
             names[name] = value
@@ -276,7 +262,7 @@ class _Calls(ast.NodeVisitor):
             elif isinstance(node, (ast.Global, ast.Nonlocal)):
                 free.update(node.names)
             elif isinstance(node, (ast.Import, ast.ImportFrom)):
-                for name, value in self._imported(node).items():
+                for name, value in imported(self.module, node).items():
                     bind(name, value)
             elif type(node).__name__ in ("MatchAs", "MatchStar", "MatchMapping"):
                 bind(getattr(node, "name", None) or getattr(node, "rest", None))
@@ -287,19 +273,19 @@ class _Calls(ast.NodeVisitor):
                     if isinstance(inner, ast.NamedExpr):
                         bind(inner.target.id)
         # A `global` or `nonlocal` name is rebound somewhere, so it is not certain either.
-        return {**names, **dict.fromkeys(free, _UNKNOWN)}
+        return {**names, **dict.fromkeys(free, MISSING)}
 
     def _resolve(self, node):
         if isinstance(node, ast.Attribute):
-            return _member(self._resolve(node.value), node.attr)
+            return member(self._resolve(node.value), node.attr)
         if not isinstance(node, ast.Name):
-            return _UNKNOWN
+            return MISSING
         for depth, (is_class, names) in enumerate(reversed(self.scopes)):
             if node.id in names and not (is_class and depth):  # methods do not see the class body
                 return names[node.id]
         if node.id in self.rebound:
-            return _UNKNOWN
-        return vars(self.module).get(node.id, _UNKNOWN)
+            return MISSING
+        return vars(self.module).get(node.id, MISSING)
 
     def visit(self, node):
         if time.monotonic() > self.deadline:
@@ -360,7 +346,7 @@ class _Calls(ast.NodeVisitor):
                 return []  # building it shows that
             owner = self.module
             for node in self.around[: self.around.index(functions[0])]:
-                owner = _member(owner, node.name)
+                owner = member(owner, node.name)
             return [owner] if id(owner) in self.ours else []
         found = []
         for held, caught in reversed(self.handlers):
@@ -396,15 +382,6 @@ class _Calls(ast.NodeVisitor):
             args += [f"{k.arg}={_literal(k.value)}" for k in node.keywords]
             self.found.append((target, f"called ({', '.join(args)})"))
         self.generic_visit(node)
-
-
-def _member(owner, name: str):
-    """What `owner.name` is, without running code of the package."""
-    if is_a(owner, types.ModuleType):
-        return vars(owner).get(name, _UNKNOWN)
-    if is_a(owner, type):
-        return next((vars(k)[name] for k in owner.__mro__ if name in vars(k)), _UNKNOWN)
-    return _UNKNOWN
 
 
 def _literal(node) -> str:

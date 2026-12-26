@@ -337,6 +337,7 @@ def _attempt(cls, func, params, hints, plan, optional, given=None):
     """Call the class. If it raises KeyError for a missing keyword, add that and try again."""
     takes_kwargs = any(p.kind is p.VAR_KEYWORD for p in params)
     keys: list = []
+    more = [v for p in params if p.kind is p.VAR_POSITIONAL for v in (given or {}).get(p.name, ())]
     while True:
         args, kwargs = [], {k: "v" for k in keys} if takes_kwargs else {}
         for p in params:
@@ -346,11 +347,12 @@ def _attempt(cls, func, params, hints, plan, optional, given=None):
                 continue
             value = given[p.name] if given and p.name in given else _value(p, hints, plan, keys)
             if p.kind is p.KEYWORD_ONLY or (
-                p.default is not p.empty and p.kind is not p.POSITIONAL_ONLY
+                p.default is not p.empty and p.kind is not p.POSITIONAL_ONLY and not more
             ):
                 kwargs[p.name] = value
             else:
                 args.append(value)
+        args += more
         if (
             not args
             and any(p.kind is p.VAR_POSITIONAL for p in params)

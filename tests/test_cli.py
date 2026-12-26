@@ -253,6 +253,63 @@ def test_what_an_exception_carries(capsys):
     assert "carrypkg.Annotated: node (of type Node)" in out
 
 
+def test_names_of_other_modules_and_places_of_arguments():
+    result = _run.audit("namespkg")
+    assert result["error"] is None and not result["failed_imports"]
+    rows = {row["cls"].rpartition(".")[2]: row for row in result["classes"]}
+    assert {name: row["carries"] for name, row in rows.items() if row["carries"]} == {
+        "Unloaded": {"keys": "of type Unheard"},
+        "Quoted": {"node": "of type Node"},
+        "AlwaysText": {"reason": "of type Node"},
+        "SometimesNode": {"reason": "of type Node"},
+        "NotAllRead": {"reason": "of type Node"},
+        "FilledLater": {"nodes": "of type Node"},
+        "Several": {"sources": "of type Node"},
+        "Second": {"node": "of type Node"},
+        "InArgs": {"args": "of type Node"},
+        "SaysName": {"args (name)": "a function"},
+        "Placed": {"node": "of type Node"},
+        "Last": {"node": "of type Node"},
+        "OnlyTwo": {"node": "of type Node"},
+        "Counted": {"args": "of type Node"},
+        "Filled": {"args": "of type Node"},
+        "AfterText": {"nodes": "of type Node"},
+        "FirstOnly": {"args": "of type Node"},
+        "TwoPlaces": {"args": "of type Node"},
+        "Stopped": {"node": "of type Node"},
+        "KeepsData": {"data": "of type Data", "node": "of type Node"},
+        "OneOfTwo": {"node": "of type Node"},
+        "NeverThere": {"node": "of type Absent"},
+        "StandIn": {"node": "of type Node"},
+        "MadeByFunction": {
+            "lock": "of type Lock",
+            "other": "of type Lock",
+            "then": "of type callable",
+        },
+        "MadeByModule": {"lock": "of type allocate_lock", "others": "of type allocate_lock"},
+        "WrittenInC": {
+            "view": "of type MappingProxyType",
+            "rows": "of type Row",
+            "shut": "of type Shut",
+        },
+        "MoreThanItsKeys": {"request": "of type Request"},
+        "OneStepDown": {"context": "of type Context"},
+        "SharedNumber": {"number": "of type Synchronized"},
+        "OnlyAtTheStart": {
+            "queue": "of type Queue",
+            "other": "of type JoinableQueue",
+            "pool": "of type ThreadPool",
+        },
+        "Refuses": {"link": "of type socket", "file": "of type TextIOWrapper"},
+        "NotLoaded": {"record": "of type Record"},
+        "Stopgaps": {
+            "tried": "of type Node",
+            "either": "of type Either",
+            "late": "of type Late",
+        },
+    }
+
+
 class Response:  # as that of requests: it pickles, and has no text for a reason yet
     reason = None
 
