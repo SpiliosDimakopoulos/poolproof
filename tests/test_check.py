@@ -131,6 +131,12 @@ def test_a_joined_list_is_seen():
     ("Joined", CRASH, "'str' object has no attribute"),
     ("StepFailed", OK, ""),
     ("HoldsLazy", CRASH, "'str' object has no attribute 'lazy'"),
+    ("OutputExists", OK, ""),
+    ("Expired", OK, ""),
+    ("TooMuch", OK, ""),
+    ("HalfTooMuch", OK, ""),
+    ("Wrapped", OK, ""),
+    ("Said", CRASH, "'str' object has no attribute 'get_message'"),
 ])  # fmt: skip
 def test_made_from_an_object(name, outcome, why):
     import objpkg

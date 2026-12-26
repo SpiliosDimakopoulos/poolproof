@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from typing import TypeVar
+
+Same = TypeVar("Same", bound="Amount")
+
 
 class Response:
     def __init__(self, body: str):
@@ -43,3 +47,11 @@ class Reply:
 class Step:
     def __init__(self, name, parent=None):
         self.name, self.parent = name, parent
+
+
+class Amount:
+    def rounded(self):
+        return self
+
+    def half(self: Same) -> Same:
+        return self

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from .things import Capabilities, Node, Reply, Response, Step
+from .things import Amount, Capabilities, Node, Reply, Response, Step
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from .things import Token
 
 
@@ -109,3 +111,38 @@ class StepFailed(Exception):
 class HoldsLazy(Exception):
     def __init__(self, held: Reply):
         super().__init__(held.lazy.message)
+
+
+class OutputExists(Exception):
+    """A method that says nothing may give what it was called on."""
+
+    def __init__(self, path: Path):
+        super().__init__(path.resolve())
+
+
+class Expired(Exception):
+    def __init__(self, when):
+        super().__init__(when.replace(microsecond=0))
+
+
+class TooMuch(Exception):
+    def __init__(self, amount: Amount):
+        super().__init__(amount.rounded())
+
+
+class HalfTooMuch(Exception):
+    def __init__(self, amount: Amount):
+        super().__init__(amount.half())
+
+
+class Wrapped(Exception):
+    def __init__(self, error):
+        self.given = error.args
+        super().__init__(error.original_error or error)
+
+
+class Said(Exception):
+    """This one tells by its name that it gives a text."""
+
+    def __init__(self, answer):
+        super().__init__(answer.get_message())

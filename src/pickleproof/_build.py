@@ -9,6 +9,7 @@ import functools
 import inspect
 import pathlib
 import pickle
+import re
 import sys
 import types
 import typing
@@ -173,7 +174,14 @@ _EXC_NAMES = {
 
 
 _PARTS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_parts` found)
-_ALIKE = {"parent", "root", "previous", "prev", "next", "inner", "original", "cause", "copy"}
+_ALIKE = _EXC_NAMES | {
+    "parent", "parent_node", "root", "root_node", "previous", "prev", "next", "inner", "original",
+    "copy", "child", "left", "right", "operand", "func",
+}  # fmt: skip
+_TEXT = re.compile(  # a method called so gives a text or plain data, `resolve` or `head` do not
+    r"(?<!con)text|message|msg|name|title|str|json|dict|reason|detail|format|render|dump|decode"
+    r"|^describe|^read|^get$"
+)
 
 
 class Hints(dict):
@@ -203,6 +211,13 @@ def _classes(tp) -> list:
         return []
     base = typing.get_origin(tp) or tp
     return [base] if isinstance(base, type) and base is not type(None) else []
+
+
+def _same_kind(tp) -> bool:
+    """`Self`, or a type variable: the method gives what it was called on, or nobody knows."""
+    if _is_union(tp):
+        return any(map(_same_kind, typing.get_args(tp)))
+    return isinstance(tp, typing.TypeVar) or getattr(tp, "_name", None) == "Self"
 
 
 def _library(tp):
@@ -505,6 +520,11 @@ def _plain_parts(exc, params, hints) -> dict:
         named = [step for step in way if step not in ("()", "[]")]
         if plain is None and named and named[-1] in _ALIKE:
             continue  # the parent of a node is a node, also when nobody wrote it down
+        if _same_kind(tp):
+            continue
+        silent = way[-1] == "()" and (tp is None or tp is typing.Any)
+        if silent and not (named and _TEXT.search(named[-1])):
+            continue  # path.resolve() is a path, when.replace(...) a time
         if type(plain) is not StandIn:  # an object may well have what the class asks for
             plain = "value" if plain is None or not _pickles(plain) else plain
             known.setdefault(name, {})[way] = plain
