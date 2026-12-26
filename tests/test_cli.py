@@ -253,6 +253,24 @@ def test_what_an_exception_carries(capsys):
     assert "carrypkg.Annotated: node (of type Node)" in out
 
 
+def test_names_of_other_modules_and_what_the_calls_pass():
+    result = _run.audit("namespkg")
+    assert result["error"] is None and not result["failed_imports"]
+    rows = {row["cls"].rpartition(".")[2]: row for row in result["classes"]}
+    assert {name: row["carries"] for name, row in rows.items() if row["carries"]} == {
+        "Unloaded": {"keys": "of type Unheard"},
+        "Quoted": {"node": "of type Node"},
+        "SometimesNode": {"reason": "of type Node"},
+        "NotAllRead": {"reason": "of type Node"},
+        "FilledLater": {"nodes": "of type Node"},
+        "Several": {"sources": "of type Node"},
+        "Second": {"node": "of type Node"},
+        "InArgs": {"args": "of type Node"},
+        "SaysName": {"args (name)": "a function"},
+    }
+    assert "the package's own calls pass plain values" in str(rows["AlwaysText"]["unsure"])
+
+
 class Response:  # as that of requests: it pickles, and has no text for a reason yet
     reason = None
 
