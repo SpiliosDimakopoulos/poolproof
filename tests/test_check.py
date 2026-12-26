@@ -1,3 +1,6 @@
+import sys
+import types
+
 import badpkg
 import pytest
 
@@ -113,3 +116,71 @@ class Joined(Exception):
 
 def test_a_joined_list_is_seen():
     assert check(dict(build(Joined))["required"]).changes == ["message"]
+
+
+@pytest.mark.parametrize("name, outcome, why", [
+    ("OwnResponse", CRASH, "'str' object has no attribute 'error_message'"),
+    ("BadToken", CRASH, "missing 1 required keyword-only argument: 'token'"),
+    ("Unsupported", CRASH, "'str' object has no attribute 'error_message'"),
+    ("Untyped", CRASH, "'str' object has no attribute 'json'"),
+    ("TextToo", OK, ""),
+    ("KeepsNode", OK, ""),
+    ("OwnReduce", OK, ""),
+    ("KeepsFirst", OK, ""),
+    ("TwoParts", CRASH, "TypeError"),
+    ("Joined", CRASH, "'str' object has no attribute"),
+    ("StepFailed", OK, ""),
+    ("HoldsLazy", CRASH, "'str' object has no attribute 'lazy'"),
+    ("OutputExists", OK, ""),
+    ("Expired", OK, ""),
+    ("TooMuch", OK, ""),
+    ("HalfTooMuch", OK, ""),
+    ("Wrapped", OK, ""),
+    ("Said", CRASH, "'str' object has no attribute 'get_message'"),
+])  # fmt: skip
+def test_made_from_an_object(name, outcome, why):
+    import objpkg
+
+    results = [check(exc) for _, exc in build(getattr(objpkg, name))]
+    assert results
+    assert {r.outcome for r in results} == {outcome}
+    assert all(why in f"{r.error_type}: {r.error}" for r in results)
+
+
+def test_only_the_optional_argument_breaks_it():
+    import objpkg
+
+    found = {how: check(exc).outcome for how, exc in build(objpkg.OnlyOptional)}
+    assert found == {"required": OK, "optional": CRASH}
+
+
+def test_a_name_that_is_not_there_when_python_runs(monkeypatch):
+    """From Python 3.14 the annotation of the method fails when it is read."""
+    module = types.ModuleType("late")
+    monkeypatch.setitem(sys.modules, "late", module)
+    exec(
+        "class Job:\n"
+        "    if __import__('sys').version_info >= (3, 14):\n"
+        "        def price(self) -> Money: ...\n"
+        "class Failed(Exception):\n"
+        "    def __init__(self, job: Job, code):\n"
+        "        super().__init__(job.title)\n",
+        vars(module),
+    )
+    assert [check(exc).outcome for _, exc in build(module.Failed)] == [CRASH]
+
+
+def test_a_response_of_requests_has_its_request():
+    requests = pytest.importorskip("requests")
+
+    class NoReply(Exception):
+        def __init__(self, response: requests.Response, *args):
+            super().__init__(*args)
+            self.response = response
+
+        def __str__(self):
+            return f"{self.response.request.method}: {self.response.status_code >= 400}"
+
+    how, exc = next(build(NoReply))
+    assert type(exc.response) is requests.Response
+    assert str(exc) == "GET: True"
