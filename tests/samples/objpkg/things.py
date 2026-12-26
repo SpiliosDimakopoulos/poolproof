@@ -24,3 +24,22 @@ class Capabilities:
 
 class Node:
     parent: Node
+
+
+class Lazy:
+    def __getattr__(self, name):
+        raise RuntimeError("not set up")
+
+
+class Reply:
+    status: int
+    reason: str
+    lazy = Lazy()
+
+    def text(self) -> str:
+        return self.reason
+
+
+class Step:
+    def __init__(self, name, parent=None):
+        self.name, self.parent = name, parent

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from .things import Capabilities, Node, Response
+from .things import Capabilities, Node, Reply, Response, Step
 
 if TYPE_CHECKING:
     from .things import Token
@@ -75,3 +75,37 @@ class KeepsFirst(Exception):
 
     def __init__(self, nodes: list[Node], more: Optional[dict[str, Node]] = None):
         super().__init__(nodes[0].parent if more is None else more["k"].parent)
+
+
+class TwoParts(Exception):
+    def __init__(self, reply: Reply):
+        super().__init__(reply.status, reply.reason)
+
+
+class OnlyOptional(Exception):
+    def __init__(self, message, response: Any = None):
+        if response is None:
+            super().__init__(message)
+        else:
+            super().__init__(message, response.status_code, response.text)
+
+
+class Joined(Exception):
+    """Wants a method and a field of the reply as they are."""
+
+    def __init__(self, reply: Reply):
+        if reply.status >= len(reply.reason):
+            raise ValueError("no such place")
+        super().__init__(", ".join([reply.text(), reply.reason]))
+
+
+class StepFailed(Exception):
+    """The parent of a step is a step, though nobody wrote it down."""
+
+    def __init__(self, step: Step):
+        super().__init__(step.parent or step)
+
+
+class HoldsLazy(Exception):
+    def __init__(self, held: Reply):
+        super().__init__(held.lazy.message)

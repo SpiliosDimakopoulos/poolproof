@@ -5,10 +5,12 @@ from __future__ import annotations
 import ast
 import datetime
 import enum
+import functools
 import inspect
 import pathlib
 import pickle
 import sys
+import types
 import typing
 import uuid
 from collections import abc
@@ -170,21 +172,25 @@ _EXC_NAMES = {
 }
 
 
+_PARTS: dict = {}  # id of a class -> (the class, so that the id stays its own, what `_parts` found)
+_ALIKE = {"parent", "root", "previous", "prev", "next", "inner", "original", "cause", "copy"}
+
+
 class Hints(dict):
     """The annotations of a function that can be evaluated."""
 
     def __init__(self, func, found):
         super().__init__(found)
-        self.func = func
+        self.func, self.all = func, None
 
     def told(self) -> dict:
         """Also those that only the type checker can evaluate."""
-        if "told" not in self.__dict__:
+        if self.all is None:
             from ._carries import _names
 
             names = _names(sys.modules.get(getattr(self.func, "__module__", None)))
-            self.__dict__["told"] = {**_evaluated(self.func, names), **self}
-        return self.__dict__["told"]
+            self.all = {**_evaluated(self.func, names), **self}
+        return self.all
 
 
 def _classes(tp) -> list:
@@ -193,6 +199,8 @@ def _classes(tp) -> list:
         return _classes(typing.get_args(tp)[0])
     if _is_union(tp):
         return [c for arg in typing.get_args(tp) for c in _classes(arg)]
+    if tp is typing.Any:  # a class from Python 3.11
+        return []
     base = typing.get_origin(tp) or tp
     return [base] if isinstance(base, type) and base is not type(None) else []
 
@@ -242,7 +250,10 @@ def _parts(cls: type) -> dict:
     An argument of its __init__ counts for the attribute of that name, and what a method returns
     for the method.
     """
+    if id(cls) in _PARTS:
+        return _PARTS[id(cls)][1]
     found: dict = {}
+    _PARTS[id(cls)] = cls, found
     for klass in cls.__mro__[::-1]:
         if klass.__module__ == "builtins":
             continue
@@ -251,8 +262,10 @@ def _parts(cls: type) -> dict:
             found.update(_hints(init).told())
         found.update(_hints(klass).told())
         for name, value in vars(klass).items():
-            func = getattr(value, "fget", None) or getattr(value, "func", None) or value
-            if inspect.isfunction(func) and not name.startswith("__"):
+            func = value
+            if isinstance(value, (property, functools.cached_property)):
+                func = getattr(value, "fget", None) or getattr(value, "func", None)
+            if isinstance(func, types.FunctionType) and not name.startswith("__"):
                 hints = _hints(func).told()
                 found.pop(name, None)
                 if "return" in hints:
@@ -268,7 +281,9 @@ def _with_parts(tp, name: str) -> StandIn:
         for part, hint in _parts(cls).items():
             value = _from_type(hint, part, ())
             if value is not None and type(value) is not StandIn and _pickles(value):
-                known[(part,)] = 1 if type(value) is int else value  # may be a place in a text
+                method = isinstance(inspect.getattr_static(cls, part, None), types.FunctionType)
+                way = (part, "()") if method else (part,)
+                known[way] = 1 if type(value) is int else value  # may be a place in a text
     return StandIn(name, 0, known)
 
 
@@ -450,6 +465,24 @@ def _as_received(exc, params, hints, again):
     a response. A made-up object would hide that: it has any attribute, and so has its message.
     """
     global _known
+    known = {}
+    try:
+        known = _plain_parts(exc, params, hints)
+    except Exception:  # the package's own classes are looked at, and may refuse
+        pass
+    if not known:
+        return exc
+    _known = known
+    try:
+        return again()
+    except Exception:
+        return exc
+    finally:
+        _known = {}
+
+
+def _plain_parts(exc, params, hints) -> dict:
+    """The plain values to put into `exc.args`: name of the argument -> {way: value}."""
     by_name = {p.name.lower(): p for p in params}
     known: dict = {}
     for value in BaseException.args.__get__(exc):
@@ -469,18 +502,13 @@ def _as_received(exc, params, hints, again):
                     classes = _classes(tp)
                 tp = _parts(classes[0]).get(step) if classes else None
         plain = _from_type(tp, name, ()) if tp is not None else None
+        named = [step for step in way if step not in ("()", "[]")]
+        if plain is None and named and named[-1] in _ALIKE:
+            continue  # the parent of a node is a node, also when nobody wrote it down
         if type(plain) is not StandIn:  # an object may well have what the class asks for
             plain = "value" if plain is None or not _pickles(plain) else plain
             known.setdefault(name, {})[way] = plain
-    if not known:
-        return exc
-    _known = known
-    try:
-        return again()
-    except Exception:
-        return exc
-    finally:
-        _known = {}
+    return known
 
 
 def _attempt(cls, func, params, hints, plan, optional, given=None):
@@ -531,7 +559,11 @@ def _hints(func) -> Hints:
 
 def _evaluated(func, names: dict) -> dict:
     hints = {}
-    for name, value in getattr(func, "__annotations__", {}).items():
+    try:
+        written = dict(func.__annotations__)
+    except Exception:  # none, or from Python 3.14 a name that is not there
+        return hints
+    for name, value in written.items():
         try:  # one unresolvable name must not hide the others
             hints[name] = eval(value, dict(names)) if isinstance(value, str) else value
         except Exception:
