@@ -29,6 +29,9 @@ from ._check import state
 PLAIN, OBJECT, UNKNOWN = "plain", "object", "unknown"
 MISSING = object()  # a name that stands for nothing known
 _TYPING: dict = {}  # id of a module -> what `_for_typing` found
+_NAMES: dict = {}  # id of a module -> what its annotations can name
+_FIELDS: dict = {}  # class -> what `_fields` found
+_INSIDE: dict = {}  # (class that only holds data, depth) -> the verdict on its fields
 ARGS: dict = {}  # id of a class -> calls: (positional, by keyword), each (verdict, why)
 OPEN: set = set()  # ids of classes that are also called with *args or **kwargs
 SET: dict = {}  # id of a class -> {attribute: (verdict, why)}, set on it from outside
@@ -150,21 +153,25 @@ def _for_typing(module) -> dict:
 
 def _names(module) -> dict:
     """What the annotations of a module can name."""
-    return {**_for_typing(module), **vars(module)} if is_a(module, types.ModuleType) else {}
+    if not is_a(module, types.ModuleType):
+        return {}
+    if id(module) not in _NAMES:
+        _NAMES[id(module)] = {**_for_typing(module), **vars(module)}
+    return _NAMES[id(module)]
 
 
 def by_type(tp, depth: int = 0, module=None) -> tuple:
     """The verdict for a value of this type. The module is where names in quotes belong."""
     if tp is None or tp is typing.Any or tp is object or isinstance(tp, typing.TypeVar):
         return (PLAIN, "") if tp is None else (UNKNOWN, "")
-    if depth > 5:
+    if depth > 8:
         return UNKNOWN, ""
     if hasattr(tp, "__supertype__"):  # NewType
         return by_type(tp.__supertype__, depth + 1, module)
     if isinstance(tp, str):
-        return by_text(tp, module, depth + 1)
+        return by_text(tp, module, depth)
     if isinstance(tp, typing.ForwardRef):
-        return by_text(tp.__forward_arg__, module, depth + 1)
+        return by_text(tp.__forward_arg__, module, depth)
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin is typing.Literal:
         return PLAIN, ""
@@ -186,10 +193,15 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
     if issubclass(base, BaseException):
         return UNKNOWN, AnException([base])
     name = f"of type {base.__qualname__}"
-    fields = _fields(base)
+    if base not in _FIELDS:
+        _FIELDS[base] = _fields(base)
+    fields = _FIELDS[base]
     if fields is not None:
         home = sys.modules.get(base.__module__)
-        inner = worst([(PLAIN, ""), *(by_type(f, depth + 1, home) for f in fields)])
+        if (base, depth) not in _INSIDE:
+            inner = worst([(PLAIN, ""), *(by_type(f, depth + 1, home) for f in fields)])
+            _INSIDE[base, depth] = inner
+        inner = _INSIDE[base, depth]
         return (OBJECT, name) if inner[0] == OBJECT else inner
     if issubclass(base, _CONTAINERS) or base in _ABSTRACT:
         return worst([(PLAIN, ""), *(by_type(a, depth + 1, module) for a in args if a is not ...)])
@@ -228,17 +240,20 @@ def by_text(text: str, module=None, depth: int = 0) -> tuple:
     names = _names(module)
     if names:
         try:
-            return by_type(eval(text, names) if text != "None" else None, depth, module)
+            meant = eval(text, names) if text != "None" else None
+            # Only a name for another text counts as a step, as it may lead back to itself.
+            return by_type(meant, depth + isinstance(meant, str), module)
         except Exception:
             pass
     bare = re.sub(r"Literal\[[^]]*\]|(['\"])(.*?)\1", r" \2 ", text)
     words = set(re.findall(r"[A-Za-z_][\w.]*", bare))
-    last = {w.rpartition(".")[2]: w for w in sorted(words)}
-    if last.keys() <= _PLAIN_WORDS:
+    last = {w.rpartition(".")[2] for w in words}
+    if last <= _PLAIN_WORDS:
         return PLAIN, ""
-    if last.keys() & {"Any", "object"} or not last:
+    if last & {"Any", "object"} or not last:
         return UNKNOWN, ""
-    return worst(_by_word(last[w], names, depth) for w in sorted(last.keys() - _PLAIN_WORDS))
+    named = [w for w in sorted(words) if w.rpartition(".")[2] not in _PLAIN_WORDS]
+    return worst(_by_word(word, names, depth) for word in named)
 
 
 def _by_word(word: str, names: dict, depth: int) -> tuple:
@@ -411,7 +426,7 @@ class Reader:
                 verdicts.append((UNKNOWN, ""))
         if bound:
             found = worst(verdicts)
-            if found[0] == OBJECT and any(verdict[0] == PLAIN for verdict in verdicts):
+            if any(verdict[0] != found[0] == OBJECT for verdict in verdicts):
                 return OBJECT, Perhaps(found[1])  # which one it is here is not known
             return found
         value = vars(self.module).get(node.id, self)
@@ -499,14 +514,12 @@ def _trace(cls, func, params, hints, param, times: int = 1, at: int = 0):
     """(attributes that keep this argument, what was read from it), or None if it cannot be told.
 
     An argument like `*nodes` is passed `times` times, and the one at place `at` is followed. What
-    stands before it has its default.
+    stands before it is passed too.
     """
     optional = [param.name] if param.default is not param.empty else []
-    given = {}
     if param.kind is param.VAR_POSITIONAL:
         before = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-        given = {p.name: p.default for p in before if p.default is not p.empty}
-        optional = list(given)
+        optional = [p.name for p in before if p.default is not p.empty]
     wanted = _wanted(hints.get(param.name))
     makers = [lambda: _Tracer(param.name)]
     if wanted is not None:
@@ -516,7 +529,7 @@ def _trace(cls, func, params, hints, param, times: int = 1, at: int = 0):
         tracer = tracers[at]
         value = tracers if param.kind is param.VAR_POSITIONAL else tracer
         try:
-            exc = _attempt(cls, func, params, hints, plan, optional, {**given, param.name: value})
+            exc = _attempt(cls, func, params, hints, plan, optional, {param.name: value})
         except Exception:
             continue
         kept = [name for name, value in state(exc).items() if _holds(value, tracer)]
@@ -621,12 +634,19 @@ def carried(cls: type) -> dict:
                     keep(name, traced[0] if traced else (), worst(verdicts))
             continue
         if param.kind is param.VAR_POSITIONAL:
+            # Not found is not gone: it may be deep inside, or need other values.
+            named, lost = False, []
             for (times, at), verdicts in passed.get(param.name, {}).items():
                 verdict = worst(verdicts)
                 if verdict[0] == OBJECT or isinstance(verdict[1], AnException):
                     traced = _trace(cls, func, params, hints, param, times, at)
-                    for name in ["args"] if traced is None else _own(traced[0]):
+                    names = _own(traced[0]) if traced else []
+                    for name in names:
                         add(name, verdict)
+                    named = named or bool(names)
+                    lost.append(verdict)
+            if lost and not named:
+                add("args", worst(lost))
             continue
         traced = _trace(cls, func, params, hints, param)
         if traced is None or not traced[0]:

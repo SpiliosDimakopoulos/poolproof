@@ -67,7 +67,7 @@ class Second(Exception):
             self.node = found[1]
 
 
-class Counted(Exception):  # the nodes are gone
+class Counted(Exception):  # the nodes are gone, but that cannot be told from kept deep inside
     def __init__(self, *nodes):
         super().__init__(len(nodes))
 
@@ -145,6 +145,26 @@ class OnlyTwo(Exception):
         self.node = parts[1] if len(parts) == 2 else None
 
 
+class Filled(Exception):  # kept only in another shape
+    def __init__(self, *nodes):
+        super().__init__("x")
+        self.nodes = dict.fromkeys(nodes)
+
+
+class AfterText(Exception):  # which one keeps them depends on the text before them
+    def __init__(self, message="", *nodes):
+        super().__init__(message)
+        if message:
+            self.nodes = nodes
+        else:
+            self.unnamed = nodes
+
+
+class CalledFirst(Exception):  # the function gives the text
+    def __init__(self, message: str):
+        super().__init__(message)
+
+
 class FirstOnly(Exception):
     def __init__(self, *parts):
         super().__init__(parts[0])
@@ -162,4 +182,13 @@ def by_place(number, node: types.Node):
         raise OnlyTwo("x", node)
     if number == 5:
         raise OnlyTwo("x", "y", "z")
+    if number == 6:
+        raise Filled(node)
+    if number == 7:
+        raise AfterText("x", node)
     raise FirstOnly("x", node)
+
+
+def call_first(message: Callable[[], str]):
+    message = message()
+    raise CalledFirst(message)

@@ -271,6 +271,10 @@ def test_names_of_other_modules_and_places_of_arguments():
         "Placed": {"node": "of type Node"},
         "Last": {"node": "of type Node"},
         "OnlyTwo": {"node": "of type Node"},
+        "Counted": {"args": "of type Node"},
+        "Filled": {"args": "of type Node"},
+        "AfterText": {"nodes": "of type Node"},
+        "FirstOnly": {"args": "of type Node"},
     }
 
 
