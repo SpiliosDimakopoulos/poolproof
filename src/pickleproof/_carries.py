@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import builtins
 import collections.abc as abc
+import copyreg
 import dataclasses
 import datetime
 import dis
@@ -20,6 +21,7 @@ import itertools
 import os
 import pathlib
 import re
+import struct
 import sys
 import tokenize
 import types
@@ -196,6 +198,8 @@ def _makes(value) -> bool:
 
 def _makes_inside(tp, depth: int = 0) -> bool:
     parts = typing.get_args(tp) if depth < 8 and typing.get_origin(tp) is not typing.Literal else ()
+    if hasattr(tp, "__metadata__"):
+        parts = parts[:1]  # the rest of Annotated is not about the type
     return _makes(tp) or any(_makes_inside(part, depth + 1) for part in parts)
 
 
@@ -277,7 +281,7 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
             _INSIDE[id(base), depth] = inner
         inner = _INSIDE[id(base), depth]
         return (OBJECT, name) if inner[0] == OBJECT else inner
-    holds = issubclass(base, _CONTAINERS) and not _only_c(base)
+    holds = issubclass(base, _CONTAINERS) and not _sealed(base)
     if holds or any(base is a for a in _ABSTRACT):
         return worst([(PLAIN, ""), *(by_type(a, depth + 1, module) for a in args if a is not ...)])
     for klass in base.__mro__:
@@ -288,12 +292,17 @@ def by_type(tp, depth: int = 0, module=None) -> tuple:
     return OBJECT, name
 
 
-def _only_c(cls: type) -> bool:
-    """Whether it is written in C and brings nothing for pickle, as an element of lxml, which has
-    the methods of a container."""
-    if cls.__flags__ & 1 << 9 or issubclass(cls, (dict, list, tuple, set, frozenset)):
-        return False  # the flag is on every class that Python code makes
-    return not any(_WAYS & set(vars(k)) for k in cls.__mro__ if k is not object)
+def _sealed(cls: type) -> bool:
+    """Whether pickle cannot send it although it may have the methods of a container: its way for
+    pickle raises, or it has none and is written in C, as an element of lxml."""
+    way = next((k for k in cls.__mro__ if k is not object and _WAYS & set(vars(k))), None)
+    if way or issubclass(cls, (dict, list, tuple, set, frozenset)):
+        return way is not None and _refuses(way)
+    # What pickle asks too: is there room for more than __dict__, __weakref__ and the slots?
+    places = (cls.__dictoffset__ > 0) + (cls.__weakrefoffset__ > 0)
+    places += len(copyreg._slotnames(cls) or ())
+    room = object.__basicsize__ + places * struct.calcsize("P")
+    return cls.__itemsize__ != 0 or cls.__basicsize__ > room
 
 
 def _refuses(cls: type) -> bool:
@@ -301,6 +310,12 @@ def _refuses(cls: type) -> bool:
     if any(cls is kind for kind in _OPEN_FILES):
         return True
     way = next(vars(cls)[name] for name in sorted(_WAYS, reverse=True) if name in vars(cls))
+    if getattr(way, "__name__", "") == "__reduce_cython__":
+        # Cython gives every class this method. It works when this function stands beside it.
+        module = sys.modules.get(cls.__module__)
+        return module is not None and f"__pyx_unpickle_{cls.__name__}" not in vars(module)
+    if cls.__module__.partition(".")[0] == "multidict" and cls.__name__.endswith("DictProxy"):
+        return True  # the headers of aiohttp, in C
     if not is_a(way, types.FunctionType) or "NotImplementedError" in way.__code__.co_names:
         return False  # the last is for the classes below it to write
     for step in dis.get_instructions(way):

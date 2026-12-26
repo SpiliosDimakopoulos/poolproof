@@ -12,10 +12,11 @@ if TYPE_CHECKING:
     from _thread import allocate_lock as Lock  # a function, as Lock is before Python 3.13
     from io import TextIOWrapper
     from socket import socket
+    from sqlite3 import Row
     from types import MappingProxyType
 
     from . import types as kinds
-    from .types import Absent, Given, Key, Nodes, Value
+    from .types import Absent, Given, Key, Nodes, Open, Shut, Value
     from .types import Absent as Faster
     from .types import Node as Stopgap
 else:
@@ -284,9 +285,9 @@ class Refuses(Exception):  # both have a method for pickle, and it raises
 
 
 class WrittenInC(Exception):  # it has the methods of a container, and pickle refuses it
-    def __init__(self, view: MappingProxyType):
+    def __init__(self, view: MappingProxyType, rows: list[Row] = (), shut: Shut = 0, open: Open = 0):
         super().__init__("x")
-        self.view = view
+        self.view, self.rows, self.shut, self.open = view, rows, shut, open
 
 
 class NotLoaded(Exception):  # the package is there, only the name is not

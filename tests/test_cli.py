@@ -287,7 +287,11 @@ def test_names_of_other_modules_and_places_of_arguments():
             "then": "of type callable",
         },
         "MadeByModule": {"lock": "of type allocate_lock", "others": "of type allocate_lock"},
-        "WrittenInC": {"view": "of type mappingproxy"},
+        "WrittenInC": {
+            "view": "of type mappingproxy",
+            "rows": "of type Row",
+            "shut": "of type Shut",
+        },
         "Refuses": {"link": "of type socket", "file": "of type TextIOWrapper"},
         "NotLoaded": {"record": "of type Record"},
         "Stopgaps": {
